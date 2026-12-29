@@ -1,5 +1,9 @@
-use pm_core::{APP_VERSION, config::default_data_dir};
-use pm_state::{AppState, ThemeId, ThemeMode};
+use pm_core::{
+    APP_VERSION,
+    config::default_data_dir,
+    sys_reboot::{format_countdown_hms, format_target_datetime_now},
+};
+use pm_state::{AppState, RebootMode, ThemeId, ThemeMode};
 
 use crate::action::{HitCursor, Rect, UiAction};
 use crate::painter::{FontStyle, TextAlign};
@@ -119,8 +123,8 @@ pub fn draw_settings_page(
 
     y += 198.0;
 
-    // 2. 监控、桌面浮窗胶囊与系统权限卡片
-    let sys_r = Rect::new(area.x, y, area.w, 198.0);
+    // 2. 监控、桌面浮窗胶囊、定时重启与系统权限卡片
+    let sys_r = Rect::new(area.x, y, area.w, 248.0);
     ctx.card(sys_r);
     ctx.painter.draw_text(
         "运行监控、桌面悬浮胶囊与系统集成",
@@ -219,7 +223,82 @@ pub fn draw_settings_page(
         );
     }
 
-    y += 210.0;
+    // 行 4：本机定时重启计划
+    ry += 48.0;
+    ctx.painter.draw_line(
+        sys_r.x + 16.0,
+        ry - 4.0,
+        sys_r.x + sys_r.w - 16.0,
+        ry - 4.0,
+        ctx.theme.border,
+        1.0,
+    );
+    ctx.painter.draw_text(
+        "本机定时重启计划",
+        Rect::new(sys_r.x + 16.0, ry, 200.0, 24.0),
+        FontStyle::BodyMedium,
+        TextAlign::Left,
+        ctx.theme.text_1,
+    );
+    let active_rem = state.reboot_remaining_secs();
+    let (rb_desc, rb_col) = if let Some(rem) = active_rem {
+        let mode_lbl = if state.reboot_mode == RebootMode::Daily {
+            format!("每天 {}", state.reboot_daily_time)
+        } else {
+            "单次倒计时".to_owned()
+        };
+        (
+            format!(
+                "已启用 [{mode_lbl}] · 剩余 {} · 预计 {} 重启",
+                format_countdown_hms(rem),
+                format_target_datetime_now(state.reboot_target_epoch)
+            ),
+            if rem <= 60 {
+                ctx.theme.danger
+            } else {
+                ctx.theme.amber
+            },
+        )
+    } else {
+        (
+            "支持按间隔倒计时或每天定点重启本机，触发前先优雅关闭托管服务并留 15 秒缓冲"
+                .to_owned(),
+            ctx.theme.text_3,
+        )
+    };
+    ctx.painter.draw_text(
+        &rb_desc,
+        Rect::new(sys_r.x + 16.0, ry + 22.0, sys_r.w - 230.0, 16.0),
+        FontStyle::Caption,
+        TextAlign::Left,
+        rb_col,
+    );
+    if active_rem.is_some() {
+        ctx.button(
+            Rect::new(sys_r.x + sys_r.w - 102.0, ry + 6.0, 86.0, 28.0),
+            "取消计划",
+            BtnKind::Danger,
+            true,
+            UiAction::RebootCancelSchedule,
+        );
+        ctx.button(
+            Rect::new(sys_r.x + sys_r.w - 196.0, ry + 6.0, 86.0, 28.0),
+            "修改计划",
+            BtnKind::Secondary,
+            true,
+            UiAction::OpenRebootModal,
+        );
+    } else {
+        ctx.button(
+            Rect::new(sys_r.x + sys_r.w - 116.0, ry + 6.0, 100.0, 28.0),
+            "设置定时重启",
+            BtnKind::Secondary,
+            true,
+            UiAction::OpenRebootModal,
+        );
+    }
+
+    y += 260.0;
 
     // 3. 全局配置备份与环境信息卡片
     let bk_r = Rect::new(area.x, y, area.w, 126.0);

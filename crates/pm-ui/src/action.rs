@@ -72,6 +72,7 @@ pub enum UiAction {
     HomeClearScriptSel,
     HomeBatchStartScripts,
     HomeBatchStopScripts,
+    HomeCopyText(String, String),
 
     // 项目启动器
     ProjSetCat(ProjCatFilter),
@@ -103,13 +104,16 @@ pub enum UiAction {
     ScriptOpenManualAdd,
     ScriptOpenEdit(String),
     ScriptStartAll,
+    ScriptStartAutoStarts,
     ScriptStopAll,
     ScriptStart(String),
     ScriptStop(String),
     ScriptRestart(String),
+    ScriptToggleAutoStart(String),
     ScriptMoveOrder(String, i32),
     ScriptDelete(String),
     ScriptOpenLogs(String),
+    ScriptOpenUrl(String),
     ScriptOpenExplorer(String),
 
     // 端口与进程监控
@@ -173,6 +177,12 @@ pub enum UiAction {
     // 设置与配置备份
     BackupExport,
     BackupImport,
+    OpenRebootModal,
+    RebootModalSetMode(bool),
+    RebootModalPresetMinutes(u32),
+    RebootModalPresetDaily(String),
+    RebootConfirmSchedule,
+    RebootCancelSchedule,
 
     // 模态框与浮层交互
     CloseOverlay,
@@ -192,6 +202,7 @@ pub enum UiAction {
     FormAutoDetectDir,
     FormSetJvmPreset(String),
     FormBrowseScriptPath,
+    FormToggleScriptAutoStart,
     FormSaveProject,
     FormSaveScript,
     CloseGuardHideBg,

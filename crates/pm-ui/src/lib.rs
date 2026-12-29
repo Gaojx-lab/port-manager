@@ -161,7 +161,6 @@ impl PmUi {
             NavTab::Purity => pages::purity::draw_purity_page(&mut ctx, state, area, scroll),
             NavTab::Settings => pages::settings::draw_settings_page(&mut ctx, state, area, scroll),
         };
-        ctx.draw_scrollbar(area, content_h, scroll);
         ctx.painter.pop_clip();
 
         self.last_content_h[tab_idx] = content_h;

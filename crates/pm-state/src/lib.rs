@@ -274,6 +274,7 @@ pub enum ProjCatFilter {
 pub enum ScriptFilter {
     All,
     Running,
+    AutoStart,
     Stopped,
     Error,
 }
@@ -416,12 +417,47 @@ pub struct ProjectFormState {
     pub favorite: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RebootMode {
+    #[default]
+    Off,
+    Countdown,
+    Daily,
+}
+
+impl RebootMode {
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Countdown => "countdown",
+            Self::Daily => "daily",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "countdown" => Self::Countdown,
+            "daily" => Self::Daily,
+            _ => Self::Off,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RebootModalState {
+    pub mode: RebootMode,
+    pub minutes_text: String,
+    pub daily_time_text: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ScriptFormState {
     pub id: String,
     pub path: String,
     pub name: String,
     pub custom_ports_text: String,
+    pub access_url: String,
+    pub auto_start: bool,
     pub notes: String,
 }
 
@@ -436,6 +472,7 @@ pub enum ActiveOverlay {
     ProjectCandidates(ProjectCandidatesState),
     ProjectForm(ProjectFormState),
     ScriptForm(ScriptFormState),
+    RebootModal(RebootModalState),
     CloseGuard {
         running_projects: usize,
         running_scripts: usize,
@@ -481,6 +518,14 @@ pub struct AppState {
     pub memory_cleaning: bool,
     pub auto_clean_threshold_pct: u8,
     pub auto_clean_interval_min: u32,
+
+    // 本机定时重启计划状态
+    pub reboot_mode: RebootMode,
+    pub reboot_target_epoch: i64,
+    pub reboot_daily_time: String,
+    pub reboot_last_interval_min: u32,
+    pub reboot_warned_60s: bool,
+    pub reboot_dispatched: bool,
 
     // 代理纯度检测状态
     pub purity_config: PurityConfigVO,
@@ -587,6 +632,34 @@ impl AppState {
             memory_cleaning: false,
             auto_clean_threshold_pct: settings.auto_clean_threshold_pct,
             auto_clean_interval_min: settings.auto_clean_interval_min,
+            reboot_mode: {
+                let m = RebootMode::from_id(&settings.reboot_mode);
+                if m == RebootMode::Countdown
+                    && settings.reboot_target_epoch <= Local::now().timestamp() + 15
+                {
+                    RebootMode::Off
+                } else {
+                    m
+                }
+            },
+            reboot_target_epoch: {
+                let m = RebootMode::from_id(&settings.reboot_mode);
+                if m == RebootMode::Countdown
+                    && settings.reboot_target_epoch > Local::now().timestamp() + 15
+                {
+                    settings.reboot_target_epoch
+                } else {
+                    0
+                }
+            },
+            reboot_daily_time: if settings.reboot_daily_time.trim().is_empty() {
+                "04:00".to_owned()
+            } else {
+                settings.reboot_daily_time.trim().to_owned()
+            },
+            reboot_last_interval_min: settings.reboot_last_interval_min.max(1),
+            reboot_warned_60s: false,
+            reboot_dispatched: false,
             purity_config: PurityConfigVO::default(),
             purity_inventory: V2RayNInventoryVO::default(),
             purity_tab: PurityTab::Report,
@@ -660,7 +733,18 @@ impl AppState {
             pill_y: pill_pos.map(|p| p.1),
             auto_clean_threshold_pct: self.auto_clean_threshold_pct,
             auto_clean_interval_min: self.auto_clean_interval_min,
+            reboot_mode: self.reboot_mode.id().to_owned(),
+            reboot_target_epoch: self.reboot_target_epoch,
+            reboot_daily_time: self.reboot_daily_time.clone(),
+            reboot_last_interval_min: self.reboot_last_interval_min,
         }
+    }
+
+    pub fn reboot_remaining_secs(&self) -> Option<i64> {
+        if self.reboot_mode == RebootMode::Off || self.reboot_target_epoch <= 0 {
+            return None;
+        }
+        Some((self.reboot_target_epoch - Local::now().timestamp()).max(0))
     }
 
     pub fn push_toast(&mut self, text: impl Into<String>, is_error: bool, now_ms: u64) {
@@ -698,11 +782,13 @@ impl AppState {
             InputSlot::FormField0 => match &self.overlay {
                 ActiveOverlay::ProjectForm(f) => &f.work_dir,
                 ActiveOverlay::ScriptForm(f) => &f.path,
+                ActiveOverlay::RebootModal(r) => &r.minutes_text,
                 _ => "",
             },
             InputSlot::FormField1 => match &self.overlay {
                 ActiveOverlay::ProjectForm(f) => &f.name,
                 ActiveOverlay::ScriptForm(f) => &f.name,
+                ActiveOverlay::RebootModal(r) => &r.daily_time_text,
                 _ => "",
             },
             InputSlot::FormField2 => match &self.overlay {
@@ -717,6 +803,7 @@ impl AppState {
             },
             InputSlot::FormField4 => match &self.overlay {
                 ActiveOverlay::ProjectForm(f) => &f.custom_jdk_home,
+                ActiveOverlay::ScriptForm(f) => &f.access_url,
                 _ => "",
             },
             InputSlot::FormField5 => match &self.overlay {
@@ -764,11 +851,13 @@ impl AppState {
             InputSlot::FormField0 => match &mut self.overlay {
                 ActiveOverlay::ProjectForm(pf) => pf.work_dir = buf,
                 ActiveOverlay::ScriptForm(sf) => sf.path = buf,
+                ActiveOverlay::RebootModal(rm) => rm.minutes_text = buf,
                 _ => return false,
             },
             InputSlot::FormField1 => match &mut self.overlay {
                 ActiveOverlay::ProjectForm(pf) => pf.name = buf,
                 ActiveOverlay::ScriptForm(sf) => sf.name = buf,
+                ActiveOverlay::RebootModal(rm) => rm.daily_time_text = buf,
                 _ => return false,
             },
             InputSlot::FormField2 => match &mut self.overlay {
@@ -783,6 +872,7 @@ impl AppState {
             },
             InputSlot::FormField4 => match &mut self.overlay {
                 ActiveOverlay::ProjectForm(pf) => pf.custom_jdk_home = buf,
+                ActiveOverlay::ScriptForm(sf) => sf.access_url = buf,
                 _ => return false,
             },
             InputSlot::FormField5 => match &mut self.overlay {
@@ -901,6 +991,7 @@ impl AppState {
             .filter(|s| match self.script_filter {
                 ScriptFilter::All => true,
                 ScriptFilter::Running => matches!(s.runtime.state.as_str(), "RUNNING" | "STARTING"),
+                ScriptFilter::AutoStart => s.auto_start,
                 ScriptFilter::Stopped => s.runtime.state == "STOPPED",
                 ScriptFilter::Error => matches!(s.runtime.state.as_str(), "ERROR" | "DEGRADED"),
             })
@@ -908,6 +999,11 @@ impl AppState {
                 kw.is_empty()
                     || s.name.to_ascii_lowercase().contains(&kw)
                     || s.path.to_ascii_lowercase().contains(&kw)
+                    || s.access_url.to_ascii_lowercase().contains(&kw)
+                    || s.runtime
+                        .access_urls
+                        .iter()
+                        .any(|u| u.to_ascii_lowercase().contains(&kw))
                     || s.expected_ports.iter().any(|p| p.to_string().contains(&kw))
                     || s.runtime
                         .listening_ports
@@ -1268,6 +1364,12 @@ impl AppState {
                 id: "act:clean-mem-deep".into(),
                 title: "执行深度内存清理 (clean mem deep)".into(),
                 subtitle: "深度回收待机清单、修改页与系统文件缓存".into(),
+                shortcut: String::new(),
+            },
+            PaletteCommand {
+                id: "act:reboot-schedule".into(),
+                title: "设置本机定时重启（倒计时 / 每天定点）".into(),
+                subtitle: "配置 Windows 自动重启倒计时或每日定点重启计划".into(),
                 shortcut: String::new(),
             },
             PaletteCommand {

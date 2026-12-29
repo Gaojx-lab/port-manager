@@ -45,6 +45,9 @@ pub fn draw_active_overlay(ctx: &mut DrawCtx<'_>, state: &AppState, win_w: f32, 
         ActiveOverlay::ScriptForm(sf) => {
             draw_script_form_modal(ctx, state, sf, win_w, win_h);
         }
+        ActiveOverlay::RebootModal(rm) => {
+            draw_reboot_modal(ctx, state, rm, win_w, win_h);
+        }
         ActiveOverlay::CloseGuard {
             running_projects,
             running_scripts,
@@ -826,7 +829,7 @@ fn draw_script_form_modal(
     win_h: f32,
 ) {
     let w = 560.0f32.min(win_w - 40.0);
-    let h = 360.0;
+    let h = 456.0;
     let r = Rect::new((win_w - w) * 0.5, (win_h - h) * 0.5, w, h);
     draw_modal_shell(
         ctx,
@@ -836,7 +839,7 @@ fn draw_script_form_modal(
         } else {
             "编辑 BAT 脚本配置"
         },
-        "支持 .bat / .cmd / .lnk 快捷方式，留空端口自动推断",
+        "支持 .bat / .cmd / .lnk 快捷方式，支持自启动与前端地址快速打开",
     );
 
     let mut y = r.y + 68.0;
@@ -854,8 +857,32 @@ fn draw_script_form_modal(
     ctx.text_input(state, Rect::new(r.x + 18.0, y + 18.0, lw, 28.0), InputSlot::FormField2, "留空则自动推断，如 8848, 9848", false, false);
     y += 56.0;
 
+    ctx.painter.draw_text("前端访问地址（可选，多个逗号分隔；留空自动识别）", Rect::new(r.x + 18.0, y, lw, 16.0), FontStyle::Caption, TextAlign::Left, ctx.theme.text_2);
+    ctx.text_input(state, Rect::new(r.x + 18.0, y + 18.0, lw, 28.0), InputSlot::FormField4, "例如 http://127.0.0.1:8009/", false, false);
+    y += 56.0;
+
     ctx.painter.draw_text("备注说明（可选）", Rect::new(r.x + 18.0, y, lw, 16.0), FontStyle::Caption, TextAlign::Left, ctx.theme.text_2);
     ctx.text_input(state, Rect::new(r.x + 18.0, y + 18.0, lw, 28.0), InputSlot::FormField3, "本地微服务调试依赖", false, false);
+    y += 56.0;
+
+    ctx.checkbox(
+        Rect::new(r.x + 18.0, y, 22.0, 24.0),
+        sf.auto_start,
+        UiAction::FormToggleScriptAutoStart,
+    );
+    let lbl_r = Rect::new(r.x + 44.0, y, lw - 28.0, 24.0);
+    ctx.painter.draw_text(
+        "随软件启动自动在后台静默运行（自启动模式）",
+        lbl_r,
+        FontStyle::Small,
+        TextAlign::Left,
+        ctx.theme.text_1,
+    );
+    ctx.push_hit(
+        lbl_r,
+        UiAction::FormToggleScriptAutoStart,
+        crate::action::HitCursor::Hand,
+    );
 
     ctx.button(Rect::new(r.x + r.w - 190.0, r.y + r.h - 42.0, 76.0, 30.0), "取消", BtnKind::Secondary, true, UiAction::CloseOverlay);
     ctx.button(Rect::new(r.x + r.w - 106.0, r.y + r.h - 42.0, 88.0, 30.0), "保存脚本", BtnKind::Primary, true, UiAction::FormSaveScript);
@@ -915,6 +942,256 @@ fn draw_close_guard_modal(
         BtnKind::Ghost,
         true,
         UiAction::CloseOverlay,
+    );
+}
+
+fn draw_reboot_modal(
+    ctx: &mut DrawCtx<'_>,
+    state: &AppState,
+    rm: &pm_state::RebootModalState,
+    win_w: f32,
+    win_h: f32,
+) {
+    use pm_core::sys_reboot::{
+        format_countdown_hms, format_target_datetime_now, parse_hhmm, preview_countdown_target,
+        preview_daily_target,
+    };
+    use pm_state::RebootMode;
+
+    let active_rem = state.reboot_remaining_secs();
+    let w = 520.0f32.min(win_w - 40.0);
+    let h = if active_rem.is_some() { 438.0 } else { 386.0 };
+    let r = Rect::new((win_w - w) * 0.5, (win_h - h) * 0.5, w, h);
+    draw_modal_shell(
+        ctx,
+        r,
+        "本机定时重启设置",
+        "支持间隔倒计时与每天定点循环，触发前先优雅关闭托管服务并保留 15 秒系统缓冲",
+    );
+
+    let mut y = r.y + 68.0;
+    let lw = r.w - 36.0;
+
+    // 若当前已有生效中的定时重启计划，顶部展示醒目状态横幅与一键取消按钮
+    if let Some(rem) = active_rem {
+        let urgent = rem <= 60;
+        let box_r = Rect::new(r.x + 18.0, y, lw, 40.0);
+        ctx.painter.fill_rounded_rect(
+            box_r,
+            7.0,
+            if urgent {
+                ctx.theme.danger_soft
+            } else {
+                ctx.theme.amber_soft
+            },
+        );
+        ctx.painter.stroke_rounded_rect(
+            box_r,
+            7.0,
+            if urgent {
+                ctx.theme.danger
+            } else {
+                ctx.theme.amber
+            },
+            1.0,
+        );
+        let mode_tag = if state.reboot_mode == RebootMode::Daily {
+            format!("每天 {}", state.reboot_daily_time)
+        } else {
+            "单次倒计时".to_owned()
+        };
+        let target_lbl = format_target_datetime_now(state.reboot_target_epoch);
+        ctx.painter.draw_text(
+            &format!(
+                "已启用 [{mode_tag}] · 剩余 {}（预计 {target_lbl}）",
+                format_countdown_hms(rem)
+            ),
+            Rect::new(box_r.x + 12.0, box_r.y, box_r.w - 110.0, box_r.h),
+            FontStyle::SmallMedium,
+            TextAlign::Left,
+            if urgent {
+                ctx.theme.danger
+            } else {
+                ctx.theme.amber
+            },
+        );
+        ctx.button(
+            Rect::new(box_r.x + box_r.w - 88.0, box_r.y + 7.0, 78.0, 26.0),
+            "取消计划",
+            BtnKind::Danger,
+            true,
+            UiAction::RebootCancelSchedule,
+        );
+        y += 52.0;
+    }
+
+    // 模式切换栏：倒计时 / 每天定点
+    let is_daily = rm.mode == RebootMode::Daily;
+    let half = (lw - 8.0) * 0.5;
+    ctx.tab_pill(
+        Rect::new(r.x + 18.0, y, half, 30.0),
+        "倒计时 / 固定间隔重启",
+        !is_daily,
+        UiAction::RebootModalSetMode(false),
+    );
+    ctx.tab_pill(
+        Rect::new(r.x + 18.0 + half + 8.0, y, half, 30.0),
+        "每天定点循环重启",
+        is_daily,
+        UiAction::RebootModalSetMode(true),
+    );
+    y += 42.0;
+
+    if !is_daily {
+        ctx.painter.draw_text(
+            "快捷预设间隔",
+            Rect::new(r.x + 18.0, y, lw, 16.0),
+            FontStyle::Caption,
+            TextAlign::Left,
+            ctx.theme.text_2,
+        );
+        y += 20.0;
+        let presets: &[(u32, &str)] = &[
+            (15, "15 分钟"),
+            (30, "30 分钟"),
+            (60, "1 小时"),
+            (120, "2 小时"),
+            (240, "4 小时"),
+            (360, "6 小时"),
+            (720, "12 小时"),
+            (1440, "24 小时"),
+        ];
+        let cur_min: u32 = rm.minutes_text.trim().parse().unwrap_or(0);
+        let pw = (lw - 18.0) / 4.0;
+        for (idx, &(mins, lbl)) in presets.iter().enumerate() {
+            let col = (idx % 4) as f32;
+            let row = (idx / 4) as f32;
+            let pr = Rect::new(r.x + 18.0 + col * (pw + 6.0), y + row * 32.0, pw, 26.0);
+            ctx.tab_pill(
+                pr,
+                lbl,
+                cur_min == mins,
+                UiAction::RebootModalPresetMinutes(mins),
+            );
+        }
+        y += 72.0;
+
+        ctx.painter.draw_text(
+            "自定义倒计时（单位：分钟，范围 1 ~ 10080）",
+            Rect::new(r.x + 18.0, y, lw, 16.0),
+            FontStyle::Caption,
+            TextAlign::Left,
+            ctx.theme.text_2,
+        );
+        ctx.text_input(
+            state,
+            Rect::new(r.x + 18.0, y + 20.0, lw, 30.0),
+            InputSlot::FormField0,
+            "例如输入 60 表示 1 小时后重启",
+            false,
+            false,
+        );
+        y += 58.0;
+
+        let (preview, prev_col) = match rm.minutes_text.trim().parse::<u32>() {
+            Ok(m) if (1..=10_080).contains(&m) => (
+                format!(
+                    "预计触发时间：{}（{} 后重启电脑，仅执行一次）",
+                    preview_countdown_target(m),
+                    format_countdown_hms((m as i64) * 60)
+                ),
+                ctx.theme.text_2,
+            ),
+            _ => (
+                "请输入 1 ~ 10080 之间的整数分钟数".to_owned(),
+                ctx.theme.danger,
+            ),
+        };
+        ctx.painter.draw_text(
+            &preview,
+            Rect::new(r.x + 18.0, y, lw, 20.0),
+            FontStyle::Caption,
+            TextAlign::Left,
+            prev_col,
+        );
+    } else {
+        ctx.painter.draw_text(
+            "常用夜间定点（点击快填）",
+            Rect::new(r.x + 18.0, y, lw, 16.0),
+            FontStyle::Caption,
+            TextAlign::Left,
+            ctx.theme.text_2,
+        );
+        y += 20.0;
+        let presets = ["03:00", "04:00", "05:00", "06:00", "23:30"];
+        let pw = (lw - 24.0) / 5.0;
+        for (idx, &t) in presets.iter().enumerate() {
+            let pr = Rect::new(r.x + 18.0 + (idx as f32) * (pw + 6.0), y, pw, 28.0);
+            ctx.tab_pill(
+                pr,
+                t,
+                rm.daily_time_text.trim() == t,
+                UiAction::RebootModalPresetDaily(t.to_owned()),
+            );
+        }
+        y += 42.0;
+
+        ctx.painter.draw_text(
+            "每天重启时间点（24 小时制 HH:MM，重启自启后长期循环生效）",
+            Rect::new(r.x + 18.0, y, lw, 16.0),
+            FontStyle::Caption,
+            TextAlign::Left,
+            ctx.theme.text_2,
+        );
+        ctx.text_input(
+            state,
+            Rect::new(r.x + 18.0, y + 20.0, lw, 30.0),
+            InputSlot::FormField1,
+            "例如 04:00 或 03:30",
+            false,
+            false,
+        );
+        y += 60.0;
+
+        let (preview, prev_col) = match parse_hhmm(&rm.daily_time_text) {
+            Some((hh, mm)) => {
+                let (target_lbl, rem) =
+                    preview_daily_target(hh, mm, state.telemetry.host.uptime_seconds);
+                (
+                    format!(
+                        "下次预计重启：{target_lbl}（距今 {} · 已内置防循环重启保护）",
+                        format_countdown_hms(rem)
+                    ),
+                    ctx.theme.text_2,
+                )
+            }
+            None => (
+                "请输入合法的 24 小时制时间，例如 04:00 或 23:30".to_owned(),
+                ctx.theme.danger,
+            ),
+        };
+        ctx.painter.draw_text(
+            &preview,
+            Rect::new(r.x + 18.0, y, lw, 20.0),
+            FontStyle::Caption,
+            TextAlign::Left,
+            prev_col,
+        );
+    }
+
+    ctx.button(
+        Rect::new(r.x + r.w - 208.0, r.y + r.h - 44.0, 76.0, 30.0),
+        "关闭",
+        BtnKind::Secondary,
+        true,
+        UiAction::CloseOverlay,
+    );
+    ctx.button(
+        Rect::new(r.x + r.w - 124.0, r.y + r.h - 44.0, 106.0, 30.0),
+        "启用定时重启",
+        BtnKind::Primary,
+        true,
+        UiAction::RebootConfirmSchedule,
     );
 }
 

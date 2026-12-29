@@ -13,6 +13,7 @@ pub mod store_util;
 pub mod sys_memory;
 pub mod sys_perf;
 pub mod sys_processes;
+pub mod sys_reboot;
 pub mod sys_services;
 pub mod sys_startup;
 pub mod toolchain;
@@ -104,6 +105,153 @@ mod tests {
         assert!(prof.inferred_ports.contains(&8848));
         assert!(prof.inferred_ports.contains(&9848));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bat_parser_handles_pushd_popd_blocks_without_corrupting_work_dir() {
+        let tmp = std::env::temp_dir().join(store_util::generate_id("pm_bat_pushd_test"));
+        fs::create_dir_all(&tmp).unwrap();
+        let bat_file = tmp.join("start-batos.bat");
+        let root_str = tmp.to_string_lossy().into_owned();
+        let script = format!(
+            "@echo off\r\n\
+             cd /d \"{root_str}\"\r\n\
+             if not exist \"backend\\.venv\" (\r\n\
+                 pushd backend\r\n\
+                 if errorlevel 1 (\r\n\
+                     popd\r\n\
+                     exit /b 1\r\n\
+                 )\r\n\
+                 popd\r\n\
+             )\r\n\
+             if \"%NEED_FE_BUILD%\"==\"1\" (\r\n\
+                 pushd frontend >nul 2>&1\r\n\
+                 if errorlevel 1 (\r\n\
+                     popd\r\n\
+                     exit /b 1\r\n\
+                 )\r\n\
+                 popd\r\n\
+             )\r\n\
+             cd /d %UNRESOLVED_TEST_DIR%\r\n\
+             backend\\.venv\\Scripts\\python.exe -m uvicorn app.main:app --port 8010\r\n"
+        );
+        fs::write(&bat_file, script).unwrap();
+
+        let (prof, ok) = bat_parser::parse_script_profile(&bat_file.to_string_lossy());
+        assert!(ok);
+        assert_eq!(
+            bat_parser::clean_path_str(Path::new(&prof.effective_work_dir)).to_ascii_lowercase(),
+            bat_parser::clean_path_str(&tmp).to_ascii_lowercase()
+        );
+        assert!(prof.inferred_ports.contains(&8010));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn script_url_inference_and_auto_start_store_compat() {
+        let tmp = std::env::temp_dir().join(store_util::generate_id("pm_bat_url_autostart"));
+        fs::create_dir_all(&tmp).unwrap();
+        let bat_file = tmp.join("start-web.bat");
+        fs::write(
+            &bat_file,
+            "@echo off\r\nset \"SERVER_PORT=8009\"\r\nrem API Docs: http://127.0.0.1:8009/docs\r\necho Web UI: http://0.0.0.0:%SERVER_PORT%/\r\n",
+        )
+        .unwrap();
+
+        let (prof, ok) = bat_parser::parse_script_profile(&bat_file.to_string_lossy());
+        assert!(ok);
+        // 主页面应排在 /docs 之前，且 0.0.0.0 归一化为 127.0.0.1
+        assert_eq!(prof.inferred_urls.first().map(String::as_str), Some("http://127.0.0.1:8009/"));
+        assert!(prof.inferred_urls.iter().any(|u| u == "http://127.0.0.1:8009/docs"));
+
+        // 手工地址优先级最高且与相同主机端口自动去重
+        let merged = bat_manager::resolve_script_access_urls(
+            "127.0.0.1:8009, http://127.0.0.1:5173",
+            &prof,
+            &["http://localhost:8009/".to_owned()],
+            &[8009, 5353],
+            &[8009],
+        );
+        assert_eq!(merged[0], "http://127.0.0.1:8009");
+        assert_eq!(merged[1], "http://127.0.0.1:5173");
+        assert_eq!(merged[2], "http://127.0.0.1:8009/docs");
+        assert!(!merged.iter().any(|u| u.contains("5353")));
+
+        // 旧版 scripts.json（无 auto_start / access_url 字段）应兼容反序列化并支持切换自启动
+        let store_path = tmp.join("scripts.json");
+        let legacy_json = serde_json::json!([{
+            "id": "bat_legacy",
+            "name": "Legacy",
+            "path": bat_file.to_string_lossy(),
+            "custom_ports": [8009],
+            "learned_ports": [],
+            "notes": "",
+            "launch_count": 3,
+            "created_at": "2026-12-01T00:00:00Z"
+        }]);
+        fs::write(&store_path, serde_json::to_string_pretty(&legacy_json).unwrap()).unwrap();
+
+        let svc = std::sync::Arc::new(PortService::new());
+        let mgr = BatManager::new(svc, Some(store_path));
+        let list0 = mgr.list_scripts().unwrap();
+        assert_eq!(list0.auto_start_count, 0);
+        assert!(!list0.items[0].auto_start);
+
+        let toggled = mgr.toggle_auto_start("bat_legacy").unwrap();
+        assert!(toggled.auto_start);
+        assert_eq!(mgr.list_scripts().unwrap().auto_start_count, 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn host_overview_and_uptime_formatting() {
+        assert_eq!(win_telemetry::format_uptime_cn(45), "45秒");
+        assert_eq!(win_telemetry::format_uptime_cn(125), "2分 05秒");
+        assert_eq!(win_telemetry::format_uptime_cn(3_661), "1小时 01分 01秒");
+        assert_eq!(win_telemetry::format_uptime_cn(90_061), "1天 01小时 01分 01秒");
+
+        let tel = win_telemetry::get_system_telemetry_snapshot();
+        assert!(!tel.host.hostname.is_empty());
+        assert!(!tel.host.os_version.is_empty());
+        assert!(!tel.host.cpu_model.is_empty());
+        assert!(tel.host.uptime_seconds > 0);
+        assert!(!tel.host.lan_ip.is_empty());
+        assert!(!tel.host.disks.is_empty());
+    }
+
+    #[test]
+    fn scheduled_reboot_parsing_and_loop_guard() {
+        use chrono::{Local, NaiveDate, NaiveTime, TimeZone};
+
+        assert_eq!(sys_reboot::parse_hhmm("4:05"), Some((4, 5)));
+        assert_eq!(sys_reboot::parse_hhmm("23：59"), Some((23, 59)));
+        assert_eq!(sys_reboot::parse_hhmm("24:00"), None);
+        assert_eq!(sys_reboot::parse_hhmm("12:60"), None);
+        assert_eq!(sys_reboot::format_countdown_hms(3_665), "01:01:05");
+        assert_eq!(sys_reboot::format_countdown_hms(90_065), "1天 01:01:05");
+
+        let base_date = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+        let morning = Local
+            .from_local_datetime(&base_date.and_time(NaiveTime::from_hms_opt(3, 0, 0).unwrap()))
+            .earliest()
+            .unwrap();
+        // 今天 04:00 尚未到达，且已开机 > 5 分钟 -> 应安排在今天 04:00 (+3600s)
+        let t1 = sys_reboot::next_daily_epoch_secs(4, 0, morning, 1200);
+        assert_eq!(t1 - morning.timestamp(), 3600);
+
+        // 今天 02:30 已过 -> 自动顺延至明天 02:30
+        let t2 = sys_reboot::next_daily_epoch_secs(2, 30, morning, 1200);
+        assert_eq!(t2 - morning.timestamp(), 23 * 3600 + 30 * 60);
+
+        // 刚开机 60 秒且距离今天 03:05 仅剩 5 分钟 -> 防死循环顺延至明天 03:05
+        let t3 = sys_reboot::next_daily_epoch_secs(3, 5, morning, 60);
+        assert_eq!(t3 - morning.timestamp(), 24 * 3600 + 5 * 60);
+
+        // 旧版 UiSettings JSON（缺少 reboot_* 字段）兼容反序列化
+        let legacy: UiSettings = serde_json::from_str(r#"{"theme_id":"neutral"}"#).unwrap();
+        assert_eq!(legacy.reboot_mode, "off");
+        assert_eq!(legacy.reboot_target_epoch, 0);
     }
 
     #[test]

@@ -14,8 +14,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_CLOAK, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmFlush,
-    DwmSetWindowAttribute,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+    DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
@@ -63,15 +63,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION, IMAGE_ICON, IsIconic, IsWindowVisible,
     IsZoomed, KillTimer, LR_DEFAULTSIZE, LR_SHARED, LoadCursorW, LoadIconW, LoadImageW,
     MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    WM_APP, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_HOTKEY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST,
-    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME,
+    RegisterWindowMessageW, SC_MAXIMIZE, SC_RESTORE, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, WM_APP, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
+    WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SIZE,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows_core::{BOOL, PCWSTR, PWSTR};
 
@@ -163,6 +163,7 @@ struct MainWndState {
     taskbar_created_msg: u32,
     last_mouse_dip: Cell<(f32, f32)>,
     cloaked_until_first_paint: Cell<bool>,
+    pending_resize: Cell<Option<(u32, u32)>>,
 }
 
 // ==================== DPI 与坐标换算 ====================
@@ -319,14 +320,33 @@ pub fn minimize_window(hwnd: HWND) {
     }
 }
 
-pub fn toggle_maximize_window(hwnd: HWND) {
-    // SAFETY: toggling maximized/restored state.
+fn update_window_corner_preference(hwnd: HWND, maximized: bool) {
+    let corner: DWM_WINDOW_CORNER_PREFERENCE = if maximized {
+        DWMWCP_DONOTROUND
+    } else {
+        DWMWCP_ROUND
+    };
+    // SAFETY: toggling Win11 rounded/square corners based on maximized state.
     unsafe {
-        if IsZoomed(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+    }
+}
+
+pub fn toggle_maximize_window(hwnd: HWND) {
+    // 使用 PostMessageW(WM_SYSCOMMAND) 异步派发最大化/还原，彻底避免在 WM_LBUTTONUP / WM_LBUTTONDBLCLK
+    // 持有 handler RefCell 借用期间同步重入 WM_SIZE 导致 on_resize 被跳过，同时保留原生缩放动画。
+    unsafe {
+        let cmd = if IsZoomed(hwnd).as_bool() {
+            SC_RESTORE
         } else {
-            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
-        }
+            SC_MAXIMIZE
+        };
+        let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(cmd as usize), LPARAM(0));
     }
 }
 
@@ -717,6 +737,7 @@ pub fn run_window<H: WindowHandler>(cfg: WindowConfig, handler: H) -> Result<(),
             taskbar_created_msg,
             last_mouse_dip: Cell::new((0.0, 0.0)),
             cloaked_until_first_paint: Cell::new(true),
+            pending_resize: Cell::new(None),
         });
         let state_ptr = Box::into_raw(state);
 
@@ -935,10 +956,16 @@ unsafe extern "system" fn main_wnd_proc(
         WM_SIZE => {
             let w = (lparam.0 & 0xFFFF) as u32;
             let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
-            if w > 0 && h > 0
-                && let Ok(mut hdl) = state.handler.try_borrow_mut()
-            {
-                hdl.on_resize(hwnd, w, h);
+            let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
+            update_window_corner_preference(hwnd, zoomed);
+            if w > 0 && h > 0 {
+                if let Ok(mut hdl) = state.handler.try_borrow_mut() {
+                    state.pending_resize.set(None);
+                    hdl.on_resize(hwnd, w, h);
+                } else {
+                    state.pending_resize.set(Some((w, h)));
+                    invalidate_window(hwnd);
+                }
             }
             LRESULT(0)
         }
@@ -968,6 +995,9 @@ unsafe extern "system" fn main_wnd_proc(
                 let _ = BeginPaint(hwnd, &mut ps);
             }
             let painted = if let Ok(mut hdl) = state.handler.try_borrow_mut() {
+                if let Some((pw, ph)) = state.pending_resize.take() {
+                    hdl.on_resize(hwnd, pw, ph);
+                }
                 hdl.on_paint(hwnd);
                 true
             } else {

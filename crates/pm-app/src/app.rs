@@ -3,18 +3,23 @@
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use chrono::{Duration as ChronoDuration, Local};
 use pm_core::{
     APP_VERSION, CloseTcpConnectionRequest, MemoryCleanMode, PurityBatchRequest,
     PurityCheckRequest, SaveProjectRequest, SavePurityConfigRequest, SaveScriptRequest,
     SetProcessEfficiencyRequest, SetProcessPriorityRequest, UnlockFileRequest,
+    sys_reboot::{
+        cancel_windows_reboot, format_hhmm, format_target_datetime, next_daily_epoch_secs,
+        parse_hhmm, trigger_windows_reboot,
+    },
     ui_settings::{load_ui_settings, save_ui_settings},
     win_process::{is_running_as_admin, open_in_explorer, open_url_in_browser, relaunch_as_admin},
 };
 use pm_state::{
     ActiveOverlay, AppState, CaretMove, InputSlot, KillConfirmState, LogViewerState, NavTab,
     PortDisplayRow, PortSortCol, ProcSortCol, ProjectCandidatesState, ProjectFormState,
-    PurityMode, PurityTab, ScriptFormState, ThemeId, ThemeMode, parse_env_overrides,
-    parse_ports_csv,
+    PurityMode, PurityTab, RebootModalState, RebootMode, ScriptFormState, ThemeId, ThemeMode,
+    parse_env_overrides, parse_ports_csv,
 };
 use pm_ui::{
     HitCursor, MenuEntry, Painter, PillSnapshot, PmUi, Theme, UiAction, draw_floating_pill,
@@ -736,6 +741,7 @@ impl AppHandler {
             "nav:memory" => self.handle_action(hwnd, UiAction::SelectTab(NavTab::Memory)),
             "act:clean-mem-gentle" => self.handle_action(hwnd, UiAction::MemoryCleanGentle),
             "act:clean-mem-deep" => self.handle_action(hwnd, UiAction::MemoryCleanDeep),
+            "act:reboot-schedule" => self.handle_action(hwnd, UiAction::OpenRebootModal),
             "nav:filelock" => self.handle_action(hwnd, UiAction::SelectTab(NavTab::FileLock)),
             "nav:purity" => self.handle_action(hwnd, UiAction::SelectTab(NavTab::Purity)),
             "nav:settings" => self.handle_action(hwnd, UiAction::SelectTab(NavTab::Settings)),
@@ -941,6 +947,12 @@ impl AppHandler {
                     self.hub.spawn_script_action(ScriptOp::BatchStop(ids));
                 }
             }
+            UiAction::HomeCopyText(label, text) => {
+                if !text.is_empty() && clipboard_set_text(hwnd, &text) {
+                    self.state
+                        .push_toast(format!("已复制{label}：{text}"), false, now_ms());
+                }
+            }
 
             // ==================== 项目启动器 ====================
             UiAction::ProjSetCat(c) => self.state.proj_cat = c,
@@ -1035,7 +1047,7 @@ impl AppHandler {
             UiAction::ProjToggleFav(id) => self.hub.spawn_project_action(ProjectOp::ToggleFav(id)),
             UiAction::ProjDelete(id) => self.hub.spawn_project_action(ProjectOp::Delete(id)),
             UiAction::ProjOpenLogs(id) => self.open_log_viewer(true, &id),
-            UiAction::ProjOpenUrl(u) => {
+            UiAction::ProjOpenUrl(u) | UiAction::ScriptOpenUrl(u) => {
                 if let Err(e) = open_url_in_browser(&u) {
                     self.state.push_toast(e.message, true, now_ms());
                 }
@@ -1085,16 +1097,24 @@ impl AppHandler {
                             .map(|p| p.to_string())
                             .collect::<Vec<_>>()
                             .join(", "),
+                        access_url: s.access_url.clone(),
+                        auto_start: s.auto_start,
                         notes: s.notes.clone(),
                     });
                     self.state.inputs.focus(InputSlot::FormField1);
                 }
             }
             UiAction::ScriptStartAll => self.hub.spawn_script_action(ScriptOp::StartAll),
+            UiAction::ScriptStartAutoStarts => {
+                self.hub.spawn_script_action(ScriptOp::StartAutoStarts)
+            }
             UiAction::ScriptStopAll => self.hub.spawn_script_action(ScriptOp::StopAll),
             UiAction::ScriptStart(id) => self.hub.spawn_script_action(ScriptOp::Start(id)),
             UiAction::ScriptStop(id) => self.hub.spawn_script_action(ScriptOp::Stop(id)),
             UiAction::ScriptRestart(id) => self.hub.spawn_script_action(ScriptOp::Restart(id)),
+            UiAction::ScriptToggleAutoStart(id) => {
+                self.hub.spawn_script_action(ScriptOp::ToggleAutoStart(id))
+            }
             UiAction::ScriptMoveOrder(id, dir) => {
                 self.hub.spawn_script_action(ScriptOp::MoveOrder(id, dir))
             }
@@ -1494,6 +1514,143 @@ impl AppHandler {
                 }
             }
 
+            // ==================== 本机定时重启计划 ====================
+            UiAction::OpenRebootModal => {
+                let default_mode = match self.state.reboot_mode {
+                    RebootMode::Daily => RebootMode::Daily,
+                    _ => RebootMode::Countdown,
+                };
+                self.state.overlay = ActiveOverlay::RebootModal(RebootModalState {
+                    mode: default_mode,
+                    minutes_text: self.state.reboot_last_interval_min.max(1).to_string(),
+                    daily_time_text: self.state.reboot_daily_time.clone(),
+                });
+                self.state.inputs.focus(if default_mode == RebootMode::Daily {
+                    InputSlot::FormField1
+                } else {
+                    InputSlot::FormField0
+                });
+            }
+            UiAction::RebootModalSetMode(is_daily) => {
+                if let ActiveOverlay::RebootModal(ref mut rm) = self.state.overlay {
+                    rm.mode = if is_daily {
+                        RebootMode::Daily
+                    } else {
+                        RebootMode::Countdown
+                    };
+                    self.state.inputs.focus(if is_daily {
+                        InputSlot::FormField1
+                    } else {
+                        InputSlot::FormField0
+                    });
+                }
+            }
+            UiAction::RebootModalPresetMinutes(mins) => {
+                if let ActiveOverlay::RebootModal(ref mut rm) = self.state.overlay {
+                    rm.mode = RebootMode::Countdown;
+                    rm.minutes_text = mins.to_string();
+                    self.state.inputs.focus(InputSlot::FormField0);
+                }
+            }
+            UiAction::RebootModalPresetDaily(hm) => {
+                if let ActiveOverlay::RebootModal(ref mut rm) = self.state.overlay {
+                    rm.mode = RebootMode::Daily;
+                    rm.daily_time_text = hm;
+                    self.state.inputs.focus(InputSlot::FormField1);
+                }
+            }
+            UiAction::RebootConfirmSchedule => {
+                let rm = match &self.state.overlay {
+                    ActiveOverlay::RebootModal(r) => Some(r.clone()),
+                    _ => None,
+                };
+                if let Some(rm) = rm {
+                    let now = Local::now();
+                    match rm.mode {
+                        RebootMode::Daily => {
+                            if let Some((hh, mm)) = parse_hhmm(&rm.daily_time_text) {
+                                let norm = format_hhmm(hh, mm);
+                                let target = next_daily_epoch_secs(
+                                    hh,
+                                    mm,
+                                    now,
+                                    self.state.telemetry.host.uptime_seconds,
+                                );
+                                self.state.reboot_mode = RebootMode::Daily;
+                                self.state.reboot_daily_time = norm.clone();
+                                self.state.reboot_target_epoch = target;
+                                self.state.reboot_warned_60s = false;
+                                self.state.reboot_dispatched = false;
+                                self.state.overlay = ActiveOverlay::None;
+                                self.state.inputs.blur();
+                                self.persist_ui_settings();
+                                self.state.push_toast(
+                                    format!(
+                                        "已开启每天 {norm} 定时重启（下次：{}）",
+                                        format_target_datetime(target, now)
+                                    ),
+                                    false,
+                                    now_ms(),
+                                );
+                            } else {
+                                self.state.push_toast(
+                                    "时间格式无效，请输入 24 小时制 HH:MM（如 04:00）",
+                                    true,
+                                    now_ms(),
+                                );
+                            }
+                        }
+                        _ => match rm.minutes_text.trim().parse::<u32>() {
+                            Ok(mins) if (1..=10_080).contains(&mins) => {
+                                let target =
+                                    (now + ChronoDuration::minutes(mins as i64)).timestamp();
+                                self.state.reboot_mode = RebootMode::Countdown;
+                                self.state.reboot_last_interval_min = mins;
+                                self.state.reboot_target_epoch = target;
+                                self.state.reboot_warned_60s = false;
+                                self.state.reboot_dispatched = false;
+                                self.state.overlay = ActiveOverlay::None;
+                                self.state.inputs.blur();
+                                self.persist_ui_settings();
+                                self.state.push_toast(
+                                    format!(
+                                        "已开启倒计时重启：{} 分钟后（预计 {}）",
+                                        mins,
+                                        format_target_datetime(target, now)
+                                    ),
+                                    false,
+                                    now_ms(),
+                                );
+                            }
+                            _ => {
+                                self.state.push_toast(
+                                    "倒计时分钟数需在 1 ~ 10080 分钟之间",
+                                    true,
+                                    now_ms(),
+                                );
+                            }
+                        },
+                    }
+                }
+            }
+            UiAction::RebootCancelSchedule => {
+                self.state.reboot_mode = RebootMode::Off;
+                self.state.reboot_target_epoch = 0;
+                self.state.reboot_warned_60s = false;
+                self.state.reboot_dispatched = false;
+                self.persist_ui_settings();
+                let sys_aborted = cancel_windows_reboot();
+                self.state.push_toast(
+                    if sys_aborted {
+                        "已取消本机定时重启计划并撤回系统重启倒计时"
+                    } else {
+                        "已取消本机定时重启计划"
+                    },
+                    false,
+                    now_ms(),
+                );
+            }
+
             // ==================== 备份导出与导入 ====================
             UiAction::BackupExport => {
                 let default_name = format!(
@@ -1692,6 +1849,11 @@ impl AppHandler {
                 }
                 self.state.inputs.blur();
             }
+            UiAction::FormToggleScriptAutoStart => {
+                if let ActiveOverlay::ScriptForm(ref mut sf) = self.state.overlay {
+                    sf.auto_start = !sf.auto_start;
+                }
+            }
             UiAction::FormSaveScript => {
                 let overlay = std::mem::replace(&mut self.state.overlay, ActiveOverlay::None);
                 if let ActiveOverlay::ScriptForm(sf) = overlay {
@@ -1700,6 +1862,8 @@ impl AppHandler {
                         name: sf.name,
                         path: sf.path,
                         custom_ports: parse_ports_csv(&sf.custom_ports_text),
+                        access_url: sf.access_url,
+                        auto_start: sf.auto_start,
                         notes: sf.notes,
                     }]);
                 }
@@ -1868,6 +2032,7 @@ impl WindowHandler for AppHandler {
         let _ = register_default_toggle_hotkey(hwnd);
         self.sync_pill(hwnd);
         self.trigger_full_refresh();
+        self.hub.spawn_auto_start_scripts();
         self.hub.spawn_performance_sample();
         self.hub.spawn_memory_overview();
         self.hub.spawn_load_purity_inventory();
@@ -2243,6 +2408,66 @@ impl WindowHandler for AppHandler {
                     self.last_auto_clean_at = Instant::now();
                     self.state.memory_cleaning = true;
                     self.hub.spawn_clean_memory(MemoryCleanMode::Gentle, "定时");
+                }
+            }
+
+            // 本机定时重启每秒检查（支持开机恢复每天定点计算、60s 提前预警、优雅停服后触发重启）
+            if self.state.reboot_mode == RebootMode::Daily
+                && self.state.reboot_target_epoch == 0
+                && self.state.telemetry.host.uptime_seconds > 0
+                && let Some((hh, mm)) = parse_hhmm(&self.state.reboot_daily_time)
+            {
+                self.state.reboot_target_epoch = next_daily_epoch_secs(
+                    hh,
+                    mm,
+                    Local::now(),
+                    self.state.telemetry.host.uptime_seconds,
+                );
+                need_paint = true;
+            }
+            if let Some(rem) = self.state.reboot_remaining_secs() {
+                need_paint = true;
+                if rem <= 60 && rem > 0 && !self.state.reboot_warned_60s {
+                    self.state.reboot_warned_60s = true;
+                    self.state.push_toast(
+                        format!(
+                            "定时重启提醒：本机将在 {rem} 秒后重启，点击首页「重启倒计时」可立即取消"
+                        ),
+                        true,
+                        now_ms(),
+                    );
+                } else if rem == 0 && !self.state.reboot_dispatched {
+                    self.state.reboot_dispatched = true;
+                    if self.state.reboot_mode == RebootMode::Daily {
+                        if let Some((hh, mm)) = parse_hhmm(&self.state.reboot_daily_time) {
+                            let tomorrow_base = Local::now() + ChronoDuration::minutes(2);
+                            self.state.reboot_target_epoch =
+                                next_daily_epoch_secs(hh, mm, tomorrow_base, 0);
+                        } else {
+                            self.state.reboot_mode = RebootMode::Off;
+                            self.state.reboot_target_epoch = 0;
+                        }
+                    } else {
+                        self.state.reboot_mode = RebootMode::Off;
+                        self.state.reboot_target_epoch = 0;
+                    }
+                    self.persist_ui_settings();
+                    self.state.push_toast(
+                        "定时重启已触发：正在优雅关闭托管服务并在 15 秒后重启计算机...",
+                        true,
+                        now_ms(),
+                    );
+                    let hub = Arc::clone(&self.hub);
+                    std::thread::spawn(move || {
+                        hub.proj_mgr.shutdown_all();
+                        hub.bat_mgr.shutdown_all();
+                        if let Err(e) = trigger_windows_reboot(
+                            15,
+                            "Porttools 定时重启计划已触发，15 秒后重启计算机（可执行 shutdown /a 取消）",
+                        ) {
+                            eprintln!("[PortManager] 定时重启调用失败: {}", e.message);
+                        }
+                    });
                 }
             }
         }

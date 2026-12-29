@@ -1,6 +1,6 @@
 //! 无状态 Direct2D 原生基础控件（按钮、胶囊标签、输入框、复选框、徽标、滚动条、Toast）。
 
-use pm_state::{AppState, InputSlot};
+use pm_state::{AppState, InputSlot, ThemeMode};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
 use crate::action::{HitCursor, HitRegion, Rect, UiAction};
@@ -39,10 +39,28 @@ impl<'a> DrawCtx<'a> {
     }
 
     pub fn card(&self, rect: Rect) {
+        let dark = self.theme.mode == ThemeMode::Dark;
+        self.painter
+            .draw_card_shadow(rect, self.theme.card_radius, dark);
         self.painter
             .fill_rounded_rect(rect, self.theme.card_radius, self.theme.card);
         self.painter
             .stroke_rounded_rect(rect, self.theme.card_radius, self.theme.border, 1.0);
+        if dark {
+            self.painter.draw_line(
+                rect.x + self.theme.card_radius,
+                rect.y + 1.0,
+                rect.x + rect.w - self.theme.card_radius,
+                rect.y + 1.0,
+                D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.045,
+                },
+                1.0,
+            );
+        }
     }
 
     pub fn button(
@@ -54,6 +72,7 @@ impl<'a> DrawCtx<'a> {
         action: UiAction,
     ) {
         let hovered = enabled && self.is_hovered(rect);
+        let light = self.theme.mode == ThemeMode::Light;
         let (bg, fg, border) = match kind {
             BtnKind::Primary => (
                 if !enabled {
@@ -90,7 +109,10 @@ impl<'a> DrawCtx<'a> {
                 } else {
                     self.theme.danger
                 },
-                Some(D2D1_COLOR_F { a: 0.35, ..self.theme.danger }),
+                Some(D2D1_COLOR_F {
+                    a: if hovered { 0.55 } else { 0.28 },
+                    ..self.theme.danger
+                }),
             ),
             BtnKind::Success => (
                 if hovered {
@@ -103,7 +125,10 @@ impl<'a> DrawCtx<'a> {
                 } else {
                     self.theme.success
                 },
-                Some(D2D1_COLOR_F { a: 0.35, ..self.theme.success }),
+                Some(D2D1_COLOR_F {
+                    a: if hovered { 0.55 } else { 0.28 },
+                    ..self.theme.success
+                }),
             ),
             BtnKind::Ghost => (
                 if hovered {
@@ -116,6 +141,18 @@ impl<'a> DrawCtx<'a> {
             ),
         };
 
+        if light && enabled && matches!(kind, BtnKind::Secondary | BtnKind::Primary) {
+            self.painter.fill_rounded_rect(
+                Rect::new(rect.x, rect.y + 1.0, rect.w, rect.h),
+                self.theme.control_radius,
+                D2D1_COLOR_F {
+                    r: 0.06,
+                    g: 0.09,
+                    b: 0.16,
+                    a: if kind == BtnKind::Primary { 0.10 } else { 0.045 },
+                },
+            );
+        }
         if bg.a > 0.001 {
             self.painter
                 .fill_rounded_rect(rect, self.theme.control_radius, bg);
@@ -123,6 +160,21 @@ impl<'a> DrawCtx<'a> {
         if let Some(bc) = border {
             self.painter
                 .stroke_rounded_rect(rect, self.theme.control_radius, bc, 1.0);
+        }
+        if enabled && kind == BtnKind::Primary && light {
+            self.painter.draw_line(
+                rect.x + self.theme.control_radius,
+                rect.y + 1.0,
+                rect.x + rect.w - self.theme.control_radius,
+                rect.y + 1.0,
+                D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.14,
+                },
+                1.0,
+            );
         }
         self.painter.draw_text(
             label,
@@ -138,6 +190,7 @@ impl<'a> DrawCtx<'a> {
 
     pub fn tab_pill(&mut self, rect: Rect, label: &str, active: bool, action: UiAction) {
         let hovered = self.is_hovered(rect);
+        let rad = (self.theme.control_radius - 1.0).max(4.0);
         let bg = if active {
             self.theme.control
         } else if hovered {
@@ -145,17 +198,24 @@ impl<'a> DrawCtx<'a> {
         } else {
             D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
         };
+        if active && self.theme.mode == ThemeMode::Light {
+            self.painter.fill_rounded_rect(
+                Rect::new(rect.x, rect.y + 1.0, rect.w, rect.h),
+                rad,
+                D2D1_COLOR_F {
+                    r: 0.06,
+                    g: 0.09,
+                    b: 0.16,
+                    a: 0.045,
+                },
+            );
+        }
         if bg.a > 0.001 {
-            self.painter
-                .fill_rounded_rect(rect, self.theme.control_radius - 1.0, bg);
+            self.painter.fill_rounded_rect(rect, rad, bg);
         }
         if active {
-            self.painter.stroke_rounded_rect(
-                rect,
-                self.theme.control_radius - 1.0,
-                self.theme.border,
-                1.0,
-            );
+            self.painter
+                .stroke_rounded_rect(rect, rad, self.theme.border, 1.0);
         }
         self.painter.draw_text(
             label,
@@ -176,7 +236,17 @@ impl<'a> DrawCtx<'a> {
     }
 
     pub fn badge(&self, rect: Rect, text: &str, bg: D2D1_COLOR_F, fg: D2D1_COLOR_F) {
-        self.painter.fill_rounded_rect(rect, rect.h * 0.45, bg);
+        let rad = rect.h * 0.45;
+        self.painter.fill_rounded_rect(rect, rad, bg);
+        self.painter.stroke_rounded_rect(
+            rect,
+            rad,
+            D2D1_COLOR_F {
+                a: (fg.a * 0.16).min(0.20),
+                ..fg
+            },
+            1.0,
+        );
         self.painter
             .draw_text(text, rect, FontStyle::Caption, TextAlign::Center, fg);
     }
@@ -188,21 +258,21 @@ impl<'a> DrawCtx<'a> {
         let br = Rect::new(bx, by, box_s, box_s);
         if checked {
             self.painter.fill_rounded_rect(br, 4.0, self.theme.accent);
-            self.painter.draw_line(
+            self.painter.draw_round_line(
                 bx + 3.5,
                 by + 7.5,
                 bx + 6.5,
-                by + 10.8,
+                by + 10.6,
                 self.theme.accent_inv,
-                1.7,
+                1.65,
             );
-            self.painter.draw_line(
+            self.painter.draw_round_line(
                 bx + 6.5,
-                by + 10.8,
-                bx + 11.8,
-                by + 4.5,
+                by + 10.6,
+                bx + 11.6,
+                by + 4.6,
                 self.theme.accent_inv,
-                1.7,
+                1.65,
             );
         } else {
             self.painter.fill_rounded_rect(br, 4.0, self.theme.control);
@@ -237,6 +307,14 @@ impl<'a> DrawCtx<'a> {
             raw_text.to_owned()
         };
 
+        if focused {
+            self.painter.stroke_rounded_rect(
+                Rect::new(rect.x - 1.5, rect.y - 1.5, rect.w + 3.0, rect.h + 3.0),
+                self.theme.control_radius + 1.5,
+                self.theme.accent_soft,
+                2.0,
+            );
+        }
         self.painter
             .fill_rounded_rect(rect, self.theme.control_radius, self.theme.control);
         let border = if focused {
@@ -250,7 +328,7 @@ impl<'a> DrawCtx<'a> {
             rect,
             self.theme.control_radius,
             border,
-            if focused { 1.4 } else { 1.0 },
+            if focused { 1.3 } else { 1.0 },
         );
 
         let left_pad = if with_search_icon {

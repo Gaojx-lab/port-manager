@@ -22,6 +22,15 @@ fn re_host_port() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| Regex::new(r"(?:127\.0\.0\.1|0\.0\.0\.0|localhost):(\d{2,5})").unwrap())
 }
+fn re_local_url() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(
+            r#"(?i)https?://(?:127\.0\.0\.1|localhost|0\.0\.0\.0|192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}):\d{2,5}(?:/[^\s"'<>|`，。；;、\)\]\}]*)?"#,
+        )
+        .unwrap()
+    })
+}
 fn re_redis_conf() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| Regex::new(r"(?m)^\s*port\s+(\d{2,5})\s*$").unwrap())
@@ -70,6 +79,7 @@ pub fn parse_script_profile(entry_path: &str) -> (ScriptStaticProfileVO, bool) {
         delay_seconds: 0,
         service_kind: "general".to_owned(),
         inferred_ports: Vec::new(),
+        inferred_urls: Vec::new(),
         script_preview: String::new(),
     };
 
@@ -132,6 +142,8 @@ pub fn parse_script_profile(entry_path: &str) -> (ScriptStaticProfileVO, bool) {
     let mut exe_set = BTreeSet::new();
     let mut sub_set = BTreeSet::new();
     let mut port_set = BTreeSet::new();
+    let mut url_list: Vec<String> = Vec::new();
+    let mut dir_stack: Vec<String> = Vec::new();
 
     for raw_line in text.replace("\r\n", "\n").lines() {
         let mut line = raw_line.trim();
@@ -140,6 +152,10 @@ pub fn parse_script_profile(entry_path: &str) -> (ScriptStaticProfileVO, bool) {
         }
         line = line.strip_prefix('@').unwrap_or(line).trim();
         let lower = line.to_ascii_lowercase();
+
+        // 提前对每行（含 rem/echo/set）展开本地变量并捕获前端访问 URL
+        let expanded_for_url = expand_vars(line, &local_vars);
+        collect_local_urls_into(&expanded_for_url, &mut url_list);
 
         if lower.starts_with("rem ") || lower == "rem" || lower.starts_with("::") {
             continue;
@@ -188,21 +204,37 @@ pub fn parse_script_profile(entry_path: &str) -> (ScriptStaticProfileVO, bool) {
             }
             continue;
         }
-        if lower.starts_with("cd ") || lower.starts_with("chdir ") || lower.starts_with("pushd ") {
+        if lower == "popd" || lower.starts_with("popd ") {
+            if let Some(prev) = dir_stack.pop() {
+                profile.effective_work_dir = prev;
+                local_vars.insert("CD".to_owned(), profile.effective_work_dir.clone());
+            }
+            continue;
+        }
+        let is_pushd = lower.starts_with("pushd ");
+        if lower.starts_with("cd ") || lower.starts_with("chdir ") || is_pushd {
             if let Some(sp) = line.find(' ') {
-                let mut arg = line[sp + 1..].trim();
+                let mut arg = strip_shell_suffix(line[sp + 1..].trim());
                 if arg.to_ascii_lowercase().starts_with("/d ") {
                     arg = arg[3..].trim();
                 }
                 let expanded = expand_vars(arg, &local_vars);
-                let arg_clean = expanded.trim_matches('"');
-                if !arg_clean.is_empty() {
+                let arg_clean = expanded.trim().trim_matches('"');
+                if !arg_clean.is_empty()
+                    && !arg_clean.contains('%')
+                    && !arg_clean
+                        .chars()
+                        .any(|c| matches!(c, '<' | '>' | '|' | '*' | '?' | '"'))
+                {
                     let p = PathBuf::from(arg_clean);
                     let resolved = if p.is_absolute() {
                         p
                     } else {
                         Path::new(&profile.effective_work_dir).join(p)
                     };
+                    if is_pushd {
+                        dir_stack.push(profile.effective_work_dir.clone());
+                    }
                     profile.effective_work_dir = clean_path_str(&resolved);
                     local_vars.insert("CD".to_owned(), profile.effective_work_dir.clone());
                 }
@@ -273,11 +305,91 @@ pub fn parse_script_profile(entry_path: &str) -> (ScriptStaticProfileVO, bool) {
 
     infer_middleware_ports_and_kind(&mut profile, &mut port_set);
     profile.inferred_ports = port_set.into_iter().collect();
+    sort_frontend_urls_first(&mut url_list);
+    profile.inferred_urls = url_list;
     if !profile.inferred_ports.is_empty() && profile.service_kind == "general" {
         profile.service_kind = "server".to_owned();
     }
 
     (profile, true)
+}
+
+/// 从任意文本（脚本或日志）中提取本地/局域网 HTTP(S) 访问地址（归一化 0.0.0.0 -> 127.0.0.1 并去重）
+pub fn extract_local_urls_from_text(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_local_urls_into(text, &mut out);
+    sort_frontend_urls_first(&mut out);
+    out
+}
+
+pub fn normalize_access_url(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '.' | '。' | '，'));
+    if trimmed.is_empty() || trimmed.contains('%') {
+        return None;
+    }
+    let with_scheme = if trimmed.to_ascii_lowercase().starts_with("http://")
+        || trimmed.to_ascii_lowercase().starts_with("https://")
+    {
+        trimmed.to_owned()
+    } else if trimmed.starts_with("127.0.0.1:")
+        || trimmed.to_ascii_lowercase().starts_with("localhost:")
+        || trimmed.starts_with("0.0.0.0:")
+    {
+        format!("http://{trimmed}")
+    } else {
+        return None;
+    };
+    Some(with_scheme.replace("://0.0.0.0:", "://127.0.0.1:"))
+}
+
+pub fn canonical_url_key(url: &str) -> String {
+    url.trim()
+        .to_ascii_lowercase()
+        .replace("://localhost:", "://127.0.0.1:")
+        .replace("://0.0.0.0:", "://127.0.0.1:")
+        .trim_end_matches('/')
+        .to_owned()
+}
+
+fn collect_local_urls_into(text: &str, out: &mut Vec<String>) {
+    for m in re_local_url().find_iter(text) {
+        if let Some(norm) = normalize_access_url(m.as_str()) {
+            let key = canonical_url_key(&norm);
+            if !out.iter().any(|ex| canonical_url_key(ex) == key) {
+                out.push(norm);
+            }
+        }
+    }
+}
+
+fn url_frontend_priority(url: &str) -> u8 {
+    let low = url.to_ascii_lowercase();
+    let after_scheme = low
+        .strip_prefix("http://")
+        .or_else(|| low.strip_prefix("https://"))
+        .unwrap_or(&low);
+    let path = after_scheme
+        .find('/')
+        .map(|i| &after_scheme[i..])
+        .unwrap_or("");
+    if path.is_empty() || path == "/" {
+        0
+    } else if path.contains("/docs")
+        || path.contains("/openapi")
+        || path.contains("/swagger")
+        || path.contains("/api")
+        || path.contains("/health")
+    {
+        2
+    } else {
+        1
+    }
+}
+
+pub fn sort_frontend_urls_first(urls: &mut [String]) {
+    urls.sort_by_key(|u| url_frontend_priority(u));
 }
 
 fn infer_middleware_ports_and_kind(
@@ -348,6 +460,18 @@ fn read_port_from_file_regex(path: &Path, re: &Regex) -> Option<u16> {
     let caps = re.captures(&txt)?;
     let p = caps[1].parse::<u16>().ok()?;
     (p > 0).then_some(p)
+}
+
+fn strip_shell_suffix(s: &str) -> &str {
+    let mut in_quotes = false;
+    for (idx, ch) in s.char_indices() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if !in_quotes && matches!(ch, '&' | '|' | '>' | '<') {
+            return s[..idx].trim();
+        }
+    }
+    s.trim()
 }
 
 pub fn clean_path_str(p: &Path) -> String {

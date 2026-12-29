@@ -13,7 +13,7 @@ use windows::Win32::System::JobObjects::{
 };
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, IsWindowVisible, SW_HIDE, ShowWindow,
+    EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible, SW_HIDE, ShowWindow,
 };
 use windows_core::BOOL;
 
@@ -119,7 +119,7 @@ impl ManagedJob {
         alive
     }
 
-    /// 自动隐藏作业对象内部由嵌套 `start` 派生的可见子窗口
+    /// 自动隐藏作业对象内部由嵌套 `start` 派生的可见控制台黑框窗口（仅限 ConsoleWindowClass，绝不误伤浏览器等 GUI 窗口）
     pub fn hide_child_console_windows(&self) {
         let pids = self.list_active_pids();
         if pids.is_empty() {
@@ -138,7 +138,14 @@ impl ManagedJob {
                     let mut win_pid = 0u32;
                     GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
                     if set.contains(&win_pid) {
-                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        let mut cls = [0u16; 64];
+                        let len = GetClassNameW(hwnd, &mut cls) as usize;
+                        if len > 0
+                            && String::from_utf16_lossy(&cls[..len])
+                                .eq_ignore_ascii_case("ConsoleWindowClass")
+                        {
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                        }
                     }
                 }
             }

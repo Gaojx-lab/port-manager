@@ -474,6 +474,18 @@ impl BackendHub {
                 Ok(v) => hub.toast(format!("已重启脚本：{}", v.name), false, true),
                 Err(e) => hub.toast(e.message, true, false),
             },
+            ScriptOp::ToggleAutoStart(id) => match hub.bat_mgr.toggle_auto_start(&id) {
+                Ok(v) => hub.toast(
+                    if v.auto_start {
+                        format!("已开启自启动模式：{}", v.name)
+                    } else {
+                        format!("已关闭自启动模式：{}", v.name)
+                    },
+                    false,
+                    true,
+                ),
+                Err(e) => hub.toast(e.message, true, false),
+            },
             ScriptOp::MoveOrder(id, dir) => match hub.bat_mgr.move_script_order(&id, dir) {
                 Ok(_) => hub.toast("已调整脚本编排顺序", false, true),
                 Err(e) => hub.toast(e.message, true, false),
@@ -484,6 +496,11 @@ impl BackendHub {
             },
             ScriptOp::StartAll => match hub.bat_mgr.start_all_scripts(true) {
                 Ok(n) => hub.toast(format!("已按编排顺序启动 {n} 个脚本"), false, true),
+                Err(e) => hub.toast(e.message, true, false),
+            },
+            ScriptOp::StartAutoStarts => match hub.bat_mgr.start_auto_start_scripts(true) {
+                Ok(0) => hub.toast("所有已开启自启动的脚本均在运行或暂无自启项", false, true),
+                Ok(n) => hub.toast(format!("已启动 {n} 个自启动脚本服务"), false, true),
                 Err(e) => hub.toast(e.message, true, false),
             },
             ScriptOp::StopAll => {
@@ -504,6 +521,23 @@ impl BackendHub {
             ScriptOp::BatchStop(ids) => {
                 let n = hub.bat_mgr.stop_scripts_batch(&ids);
                 hub.toast(format!("已批量停止 {n} 个脚本"), false, true);
+            }
+        });
+    }
+
+    /// 应用启动时在后台按编排顺序自动拉起所有开启自启动模式且尚未运行的脚本
+    pub fn spawn_auto_start_scripts(self: &Arc<Self>) {
+        let hub = Arc::clone(self);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(450));
+            match hub.bat_mgr.start_auto_start_scripts(false) {
+                Ok(0) => {}
+                Ok(n) => hub.toast(
+                    format!("自启动模式：已在后台自动启动 {n} 个脚本服务"),
+                    false,
+                    true,
+                ),
+                Err(e) => hub.toast(format!("自启动脚本失败：{}", e.message), true, true),
             }
         });
     }
@@ -769,9 +803,11 @@ pub enum ScriptOp {
     Start(String),
     Stop(String),
     Restart(String),
+    ToggleAutoStart(String),
     MoveOrder(String, i32),
     Delete(String),
     StartAll,
+    StartAutoStarts,
     StopAll,
     BatchStart(Vec<String>),
     BatchStop(Vec<String>),

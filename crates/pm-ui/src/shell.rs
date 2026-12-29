@@ -310,10 +310,28 @@ pub fn draw_shell(
             let active = state.active_tab == tab;
             let hovered = ctx.is_hovered(r);
             if active {
+                if ctx.theme.mode == ThemeMode::Light {
+                    ctx.painter.fill_rounded_rect(
+                        Rect::new(r.x, r.y + 1.0, r.w, r.h),
+                        ctx.theme.control_radius,
+                        D2D1_COLOR_F {
+                            r: 0.06,
+                            g: 0.09,
+                            b: 0.16,
+                            a: 0.04,
+                        },
+                    );
+                }
                 ctx.painter
                     .fill_rounded_rect(r, ctx.theme.control_radius, ctx.theme.selected);
+                ctx.painter.stroke_rounded_rect(
+                    r,
+                    ctx.theme.control_radius,
+                    ctx.theme.border,
+                    1.0,
+                );
                 ctx.painter.fill_rounded_rect(
-                    Rect::new(r.x + 2.0, r.y + 6.0, 3.0, r.h - 12.0),
+                    Rect::new(r.x + 2.0, r.y + 7.0, 3.0, r.h - 14.0),
                     1.5,
                     ctx.theme.accent,
                 );

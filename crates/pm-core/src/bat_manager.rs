@@ -8,7 +8,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::Local;
 
-use crate::bat_parser::{clean_path_str, parse_script_profile};
+use crate::bat_parser::{
+    canonical_url_key, clean_path_str, extract_local_urls_from_text, normalize_access_url,
+    parse_script_profile,
+};
 use crate::config::{
     AppError, AppResult, CODE_SCRIPT_PORT_CONFLICT, PROTOCOL_ALL, default_data_dir,
 };
@@ -75,6 +78,7 @@ impl BatStore {
         if let Some(existing) = guard.iter_mut().find(|it| {
             it.id == item.id || clean_path_str(Path::new(&it.path)).eq_ignore_ascii_case(&target_clean)
         }) {
+            let is_same_id = existing.id == item.id;
             item.id = existing.id.clone();
             if item.created_at.is_empty() {
                 item.created_at = existing.created_at.clone();
@@ -88,12 +92,31 @@ impl BatStore {
             if item.last_launched_at.is_empty() {
                 item.last_launched_at = existing.last_launched_at.clone();
             }
+            if !is_same_id {
+                if item.access_url.is_empty() {
+                    item.access_url = existing.access_url.clone();
+                }
+                if !item.auto_start {
+                    item.auto_start = existing.auto_start;
+                }
+            }
             *existing = item.clone();
         } else {
             guard.push(item.clone());
         }
         write_json_atomic(&self.file_path, &*guard)?;
         Ok(item)
+    }
+
+    pub fn toggle_auto_start(&self, id: &str) -> AppResult<ScriptConfigItem> {
+        let mut guard = self.items.write().unwrap_or_else(|e| e.into_inner());
+        let Some(it) = guard.iter_mut().find(|x| x.id == id) else {
+            return Err(AppError::validation("未找到指定的脚本配置记录"));
+        };
+        it.auto_start = !it.auto_start;
+        let cloned = it.clone();
+        write_json_atomic(&self.file_path, &*guard)?;
+        Ok(cloned)
     }
 
     pub fn delete(&self, id: &str) -> AppResult<()> {
@@ -280,12 +303,19 @@ impl BatManager {
             path: clean_path_str(Path::new(raw_path)),
             custom_ports: sanitize_ports(&req.custom_ports),
             learned_ports: Vec::new(),
+            access_url: req.access_url.trim().to_owned(),
+            auto_start: req.auto_start,
             notes: req.notes.trim().to_owned(),
             launch_count: 0,
             last_launched_at: String::new(),
             created_at: Local::now().to_rfc3339(),
         })?;
         self.get_script_detail(&saved.id)
+    }
+
+    pub fn toggle_auto_start(&self, id: &str) -> AppResult<ScriptItemVO> {
+        self.store.toggle_auto_start(id)?;
+        self.get_script_detail(id)
     }
 
     pub fn delete_script(&self, id: &str) -> AppResult<()> {
@@ -418,13 +448,18 @@ impl BatManager {
             .open(&console_log_path)
             .map_err(|e| AppError::internal(format!("创建控制台日志文件失败: {e}")))?;
 
-        let work_dir = if profile.effective_work_dir.is_empty() {
-            Path::new(&profile.resolved_bat_path)
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .to_path_buf()
-        } else {
+        let bat_dir = Path::new(&profile.resolved_bat_path)
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let work_dir = if !profile.effective_work_dir.is_empty()
+            && Path::new(&profile.effective_work_dir).is_dir()
+        {
             PathBuf::from(&profile.effective_work_dir)
+        } else if bat_dir.is_dir() {
+            bat_dir
+        } else {
+            PathBuf::from(".")
         };
 
         let _ = write!(
@@ -602,6 +637,27 @@ impl BatManager {
 
     pub fn start_all_scripts(&self, kill_conflicts: bool) -> AppResult<usize> {
         let configs = self.store.list();
+        self.start_script_configs(&configs, kill_conflicts)
+    }
+
+    pub fn start_auto_start_scripts(&self, kill_conflicts: bool) -> AppResult<usize> {
+        let configs: Vec<ScriptConfigItem> = self
+            .store
+            .list()
+            .into_iter()
+            .filter(|c| c.auto_start)
+            .collect();
+        if configs.is_empty() {
+            return Ok(0);
+        }
+        self.start_script_configs(&configs, kill_conflicts)
+    }
+
+    fn start_script_configs(
+        &self,
+        configs: &[ScriptConfigItem],
+        kill_conflicts: bool,
+    ) -> AppResult<usize> {
         let mut started = 0usize;
         let mut first_err = None;
         for (idx, cfg) in configs.iter().enumerate() {
@@ -900,9 +956,13 @@ impl BatManager {
         let mut running_count = 0usize;
         let mut starting_count = 0usize;
         let mut error_count = 0usize;
+        let mut auto_start_count = 0usize;
 
         for cfg in configs {
             let vo = self.build_script_item_vo(cfg, &all_bindings, &proc_snap);
+            if vo.auto_start {
+                auto_start_count += 1;
+            }
             match vo.runtime.state.as_str() {
                 "RUNNING" => running_count += 1,
                 "STARTING" => starting_count += 1,
@@ -920,6 +980,7 @@ impl BatManager {
             running_count,
             starting_count,
             error_count,
+            auto_start_count,
             port_owner_map,
             items,
         })
@@ -989,7 +1050,7 @@ impl BatManager {
             .get(&cfg.id)
             .cloned();
 
-        let rt = self.evaluate_runtime(
+        let mut rt = self.evaluate_runtime(
             &expected_ports,
             &profile,
             file_exists,
@@ -1002,11 +1063,27 @@ impl BatManager {
                 .record_learned_ports(&cfg.id, &rt.listening_ports);
         }
 
+        let log_urls = if let Some(s) = &sess {
+            let (lines, _) = read_tail_lines_smart_decoded(&s.console_log_path, 0, 32 * 1024, 80);
+            extract_local_urls_from_text(&lines.join("\n"))
+        } else {
+            Vec::new()
+        };
+        rt.access_urls = resolve_script_access_urls(
+            &cfg.access_url,
+            &profile,
+            &log_urls,
+            &rt.listening_ports,
+            &expected_ports,
+        );
+
         ScriptItemVO {
             id: cfg.id,
             name: cfg.name,
             path: cfg.path,
             expected_ports,
+            access_url: cfg.access_url,
+            auto_start: cfg.auto_start,
             notes: cfg.notes,
             launch_count: cfg.launch_count,
             last_launched_at: cfg.last_launched_at,
@@ -1557,4 +1634,71 @@ fn format_ports(ports: &[u16]) -> String {
         .map(|p| format!(":{p}"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn is_non_http_infra_port(port: u16) -> bool {
+    matches!(
+        port,
+        22 | 53 | 135 | 139 | 445 | 1433 | 1521 | 2181 | 3306 | 5353 | 5432 | 6379 | 9092 | 9300 | 9848 | 11211 | 27017
+    )
+}
+
+pub fn parse_configured_urls(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for tok in raw.split(|c: char| matches!(c, ',' | ';' | '\n' | '\r' | ' ' | '\t')) {
+        if let Some(norm) = normalize_access_url(tok) {
+            let key = canonical_url_key(&norm);
+            if !out.iter().any(|ex| canonical_url_key(ex) == key) {
+                out.push(norm);
+            }
+        }
+    }
+    out
+}
+
+pub fn resolve_script_access_urls(
+    configured_raw: &str,
+    profile: &ScriptStaticProfileVO,
+    log_urls: &[String],
+    listening_ports: &[u16],
+    expected_ports: &[u16],
+) -> Vec<String> {
+    fn push_unique(out: &mut Vec<String>, cand: &str) {
+        if out.len() >= 4 {
+            return;
+        }
+        let key = canonical_url_key(cand);
+        if !key.is_empty() && !out.iter().any(|ex| canonical_url_key(ex) == key) {
+            out.push(cand.to_owned());
+        }
+    }
+
+    let mut out: Vec<String> = Vec::new();
+
+    // 1. 用户手工配置的前端地址（最高优先级）
+    for u in parse_configured_urls(configured_raw) {
+        push_unique(&mut out, &u);
+    }
+    // 2. 运行时控制台日志中实际打印的本地访问地址
+    for u in log_urls {
+        push_unique(&mut out, u);
+    }
+    // 3. .bat 脚本静态展开后推断的本地 URL
+    for u in &profile.inferred_urls {
+        push_unique(&mut out, u);
+    }
+    // 4. 若仍无明确地址且非客户端类型，用非中间件监听/预期端口兜底
+    if out.is_empty() && profile.service_kind != "client" {
+        let port_source = if !listening_ports.is_empty() {
+            listening_ports
+        } else {
+            expected_ports
+        };
+        for &p in port_source {
+            if p > 0 && !is_non_http_infra_port(p) {
+                push_unique(&mut out, &format!("http://127.0.0.1:{p}"));
+            }
+        }
+    }
+    out
 }

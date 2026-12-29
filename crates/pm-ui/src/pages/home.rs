@@ -1,19 +1,491 @@
+use pm_core::sys_reboot::format_countdown_hms;
+use pm_core::win_telemetry::format_uptime_cn;
 use pm_state::{AppState, InputSlot, NavTab, ProjCatFilter};
+use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
 use crate::action::{HitCursor, Rect, UiAction};
 use crate::painter::{FontStyle, IconGlyph, TextAlign};
 use crate::widgets::{BtnKind, DrawCtx};
 
-/// 渲染首页双栏快捷启动台：左侧项目启动排行 Top 10 + 右侧 2×2 实时概览与脚本启动前三 Top 3
+fn draw_mini_bar(
+    ctx: &DrawCtx<'_>,
+    r: Rect,
+    pct: f64,
+    fill_color: D2D1_COLOR_F,
+) {
+    let rad = (r.h * 0.5).max(1.5);
+    ctx.painter.fill_rounded_rect(r, rad, ctx.theme.subtle);
+    let ratio = (pct / 100.0).clamp(0.0, 1.0) as f32;
+    let fw = (r.w * ratio).max(if ratio > 0.0 { r.h } else { 0.0 });
+    if fw > 0.5 {
+        ctx.painter
+            .fill_rounded_rect(Rect::new(r.x, r.y, fw.min(r.w), r.h), rad, fill_color);
+    }
+}
+
+/// 渲染首页顶部通栏「本机实时概览」仪表盘卡片（主机/系统/实时开机时长/CPU/内存/磁盘/IP与代理/活跃度）
+fn draw_host_overview_card(ctx: &mut DrawCtx<'_>, state: &AppState, rect: Rect) {
+    ctx.card(rect);
+    let host = &state.telemetry.host;
+
+    // ==================== 顶栏：主机身份 + 实时开机时长 ====================
+    let mut rx = rect.x + rect.w - 14.0;
+    if !host.boot_time.is_empty() && rect.w >= 880.0 {
+        let boot_w = 138.0;
+        ctx.painter.draw_text(
+            &format!("开机于 {}", host.boot_time),
+            Rect::new(rx - boot_w, rect.y + 10.0, boot_w, 22.0),
+            FontStyle::Caption,
+            TextAlign::Right,
+            ctx.theme.text_3,
+        );
+        rx -= boot_w + 8.0;
+    }
+
+    let uptime_str = if host.uptime_seconds > 0 {
+        format!("开机时长 {}", format_uptime_cn(host.uptime_seconds))
+    } else {
+        "开机时长 采样中...".to_owned()
+    };
+    let up_w = ((uptime_str.chars().count() as f32) * 8.0 + 22.0).clamp(152.0, 238.0);
+    let up_r = Rect::new(rx - up_w, rect.y + 10.0, up_w, 22.0);
+    let up_hover = ctx.is_hovered(up_r);
+    ctx.painter
+        .fill_rounded_rect(up_r, 6.0, ctx.theme.accent_soft);
+    ctx.painter.stroke_rounded_rect(
+        up_r,
+        6.0,
+        if up_hover {
+            ctx.theme.accent
+        } else {
+            ctx.theme.border
+        },
+        1.0,
+    );
+    ctx.painter.draw_text(
+        &uptime_str,
+        Rect::new(up_r.x + 6.0, up_r.y, up_r.w - 12.0, up_r.h),
+        FontStyle::Caption,
+        TextAlign::Center,
+        ctx.theme.accent,
+    );
+    ctx.push_hit(up_r, UiAction::SelectTab(NavTab::Performance), HitCursor::Hand);
+
+    // 定时重启快捷入口 / 实时倒计时胶囊（位于开机时长左侧，一键打开设置或取消）
+    let rb_r = if let Some(rem) = state.reboot_remaining_secs() {
+        let urgent = rem <= 60;
+        let rb_txt = format!("重启倒计时 {}", format_countdown_hms(rem));
+        let rb_w = ((rb_txt.chars().count() as f32) * 8.0 + 18.0).clamp(132.0, 198.0);
+        let r_box = Rect::new(up_r.x - 8.0 - rb_w, rect.y + 10.0, rb_w, 22.0);
+        let hov = ctx.is_hovered(r_box);
+        let (bg, fg) = if urgent {
+            (ctx.theme.danger_soft, ctx.theme.danger)
+        } else {
+            (ctx.theme.amber_soft, ctx.theme.amber)
+        };
+        ctx.painter.fill_rounded_rect(r_box, 6.0, bg);
+        ctx.painter.stroke_rounded_rect(
+            r_box,
+            6.0,
+            if hov { fg } else { D2D1_COLOR_F { a: 0.35, ..fg } },
+            1.0,
+        );
+        ctx.painter.draw_text(
+            &rb_txt,
+            Rect::new(r_box.x + 6.0, r_box.y, r_box.w - 12.0, r_box.h),
+            FontStyle::Caption,
+            TextAlign::Center,
+            fg,
+        );
+        ctx.push_hit(r_box, UiAction::OpenRebootModal, HitCursor::Hand);
+        r_box
+    } else {
+        let rb_w = 68.0;
+        let r_box = Rect::new(up_r.x - 8.0 - rb_w, rect.y + 10.0, rb_w, 22.0);
+        let hov = ctx.is_hovered(r_box);
+        ctx.painter.fill_rounded_rect(
+            r_box,
+            6.0,
+            if hov {
+                ctx.theme.control_hover
+            } else {
+                ctx.theme.control
+            },
+        );
+        ctx.painter.stroke_rounded_rect(
+            r_box,
+            6.0,
+            if hov {
+                ctx.theme.border_strong
+            } else {
+                ctx.theme.border
+            },
+            1.0,
+        );
+        ctx.painter.draw_text(
+            "定时重启",
+            r_box,
+            FontStyle::Caption,
+            TextAlign::Center,
+            if hov {
+                ctx.theme.text_1
+            } else {
+                ctx.theme.text_2
+            },
+        );
+        ctx.push_hit(r_box, UiAction::OpenRebootModal, HitCursor::Hand);
+        r_box
+    };
+    let header_right_limit = rb_r.x - 12.0;
+
+    // 左侧主机名 + 权限徽标 + 系统版本与当前用户
+    let host_name = if host.hostname.is_empty() {
+        "本机"
+    } else {
+        host.hostname.as_str()
+    };
+    ctx.painter
+        .fill_circle(rect.x + 18.0, rect.y + 21.0, 3.8, ctx.theme.success);
+    let mut lx = rect.x + 28.0;
+    let hn_w = ((host_name.chars().count() as f32) * 8.6 + 8.0).clamp(64.0, 176.0);
+    ctx.painter.draw_text(
+        host_name,
+        Rect::new(lx, rect.y + 10.0, hn_w.min((header_right_limit - lx).max(40.0)), 22.0),
+        FontStyle::BodySemi,
+        TextAlign::Left,
+        ctx.theme.text_1,
+    );
+    lx += hn_w + 6.0;
+
+    if lx + 54.0 < header_right_limit {
+        let (p_lbl, p_bg, p_fg) = if state.is_admin {
+            ("管理员", ctx.theme.accent_soft, ctx.theme.accent)
+        } else {
+            ("普通权限", ctx.theme.subtle, ctx.theme.text_3)
+        };
+        let pw = if state.is_admin { 48.0 } else { 56.0 };
+        ctx.badge(Rect::new(lx, rect.y + 12.0, pw, 18.0), p_lbl, p_bg, p_fg);
+        lx += pw + 10.0;
+    }
+
+    let os_w = (header_right_limit - lx).max(0.0);
+    if os_w >= 80.0 && !host.os_version.is_empty() {
+        let os_meta = format!("{}  ·  {}  ·  {}", host.os_version, host.username, host.arch);
+        ctx.painter.draw_text(
+            &os_meta,
+            Rect::new(lx, rect.y + 11.0, os_w, 20.0),
+            FontStyle::Caption,
+            TextAlign::Left,
+            ctx.theme.text_2,
+        );
+    }
+
+    // 分割线
+    ctx.painter.draw_line(
+        rect.x + 14.0,
+        rect.y + 39.0,
+        rect.x + rect.w - 14.0,
+        rect.y + 39.0,
+        ctx.theme.border,
+        1.0,
+    );
+
+    // ==================== 底部多列硬件与网络摘要格 ====================
+    let cols = if rect.w >= 860.0 { 5usize } else { 4usize };
+    let inner_x = rect.x + 10.0;
+    let inner_w = rect.w - 20.0;
+    let col_w = inner_w / cols as f32;
+    let cell_y = rect.y + 44.0;
+    let cell_h = 58.0;
+
+    let cell_rect = |idx: usize| -> Rect {
+        Rect::new(inner_x + idx as f32 * col_w + 4.0, cell_y, col_w - 8.0, cell_h)
+    };
+
+    for i in 1..cols {
+        let sx = inner_x + i as f32 * col_w;
+        ctx.painter
+            .draw_line(sx, cell_y + 6.0, sx, cell_y + cell_h - 6.0, ctx.theme.border, 1.0);
+    }
+
+    // 1. 处理器
+    {
+        let c = cell_rect(0);
+        if ctx.is_hovered(c) {
+            ctx.painter.fill_rounded_rect(c, 6.0, ctx.theme.hover);
+        }
+        ctx.painter.draw_text(
+            "处理器",
+            Rect::new(c.x + 8.0, c.y + 4.0, 54.0, 15.0),
+            FontStyle::Caption,
+            TextAlign::Left,
+            ctx.theme.text_3,
+        );
+        ctx.painter.draw_text(
+            &format!(
+                "{} 核 · {:.1}%",
+                state.telemetry.logical_cores, state.telemetry.cpu_percent
+            ),
+            Rect::new(c.x + 58.0, c.y + 4.0, c.w - 66.0, 15.0),
+            FontStyle::Caption,
+            TextAlign::Right,
+            ctx.theme.text_1,
+        );
+        let cpu_name = if host.cpu_model.is_empty() {
+            "采集处理器型号..."
+        } else {
+            host.cpu_model.as_str()
+        };
+        ctx.painter.draw_text(
+            cpu_name,
+            Rect::new(c.x + 8.0, c.y + 22.0, c.w - 16.0, 18.0),
+            FontStyle::SmallMedium,
+            TextAlign::Left,
+            ctx.theme.text_1,
+        );
+        let cpu_col = if state.telemetry.cpu_percent >= 85.0 {
+            ctx.theme.danger
+        } else if state.telemetry.cpu_percent >= 65.0 {
+            ctx.theme.amber
+        } else {
+            ctx.theme.cpu_line
+        };
+        draw_mini_bar(
+            ctx,
+            Rect::new(c.x + 8.0, c.y + 46.0, c.w - 16.0, 4.5),
+            state.telemetry.cpu_percent,
+            cpu_col,
+        );
+        ctx.push_hit(c, UiAction::SelectTab(NavTab::Performance), HitCursor::Hand);
+    }
+
+    // 2. 物理内存
+    {
+        let c = cell_rect(1);
+        if ctx.is_hovered(c) {
+            ctx.painter.fill_rounded_rect(c, 6.0, ctx.theme.hover);
+        }
+        ctx.painter.draw_text(
+            "物理内存",
+            Rect::new(c.x + 8.0, c.y + 4.0, 62.0, 15.0),
+            FontStyle::Caption,
+            TextAlign::Left,
+            ctx.theme.text_3,
+        );
+        ctx.painter.draw_text(
+            &format!("{:.0}%", state.telemetry.memory_percent),
+            Rect::new(c.x + 68.0, c.y + 4.0, c.w - 76.0, 15.0),
+            FontStyle::Caption,
+            TextAlign::Right,
+            ctx.theme.text_1,
+        );
+        ctx.painter.draw_text(
+            &format!(
+                "{:.1} / {:.1} GB",
+                state.telemetry.memory_used_gb, state.telemetry.memory_total_gb
+            ),
+            Rect::new(c.x + 8.0, c.y + 22.0, c.w - 16.0, 18.0),
+            FontStyle::SmallMedium,
+            TextAlign::Left,
+            ctx.theme.text_1,
+        );
+        let mem_col = if state.telemetry.memory_percent >= 88.0 {
+            ctx.theme.danger
+        } else if state.telemetry.memory_percent >= 75.0 {
+            ctx.theme.amber
+        } else {
+            ctx.theme.mem_line
+        };
+        draw_mini_bar(
+            ctx,
+            Rect::new(c.x + 8.0, c.y + 46.0, c.w - 16.0, 4.5),
+            state.telemetry.memory_percent,
+            mem_col,
+        );
+        ctx.push_hit(c, UiAction::SelectTab(NavTab::Memory), HitCursor::Hand);
+    }
+
+    // 3. 本地磁盘（固定盘前两分区空间余量）
+    {
+        let c = cell_rect(2);
+        if ctx.is_hovered(c) {
+            ctx.painter.fill_rounded_rect(c, 6.0, ctx.theme.hover);
+        }
+        ctx.painter.draw_text(
+            "本地磁盘",
+            Rect::new(c.x + 8.0, c.y + 4.0, 62.0, 15.0),
+            FontStyle::Caption,
+            TextAlign::Left,
+            ctx.theme.text_3,
+        );
+        ctx.painter.draw_text(
+            &format!("{} 分区", host.disks.len()),
+            Rect::new(c.x + 68.0, c.y + 4.0, c.w - 76.0, 15.0),
+            FontStyle::Caption,
+            TextAlign::Right,
+            ctx.theme.text_3,
+        );
+        if host.disks.is_empty() {
+            ctx.painter.draw_text(
+                "正在读取磁盘空间...",
+                Rect::new(c.x + 8.0, c.y + 24.0, c.w - 16.0, 18.0),
+                FontStyle::Caption,
+                TextAlign::Left,
+                ctx.theme.text_3,
+            );
+        } else {
+            for (k, d) in host.disks.iter().take(2).enumerate() {
+                let dy = c.y + 20.0 + (k as f32) * 18.0;
+                ctx.painter.draw_text(
+                    &format!("{} 剩 {:.0}G / {:.0}G", d.mount, d.free_gb, d.total_gb),
+                    Rect::new(c.x + 8.0, dy, c.w - 46.0, 13.0),
+                    FontStyle::Caption,
+                    TextAlign::Left,
+                    ctx.theme.text_2,
+                );
+                ctx.painter.draw_text(
+                    &format!("{:.0}%", d.used_percent),
+                    Rect::new(c.x + c.w - 40.0, dy, 32.0, 13.0),
+                    FontStyle::Caption,
+                    TextAlign::Right,
+                    ctx.theme.text_3,
+                );
+                let dcol = if d.used_percent >= 90.0 {
+                    ctx.theme.danger
+                } else if d.used_percent >= 80.0 {
+                    ctx.theme.amber
+                } else {
+                    ctx.theme.success
+                };
+                draw_mini_bar(
+                    ctx,
+                    Rect::new(c.x + 8.0, dy + 13.5, c.w - 16.0, 3.0),
+                    d.used_percent,
+                    dcol,
+                );
+            }
+        }
+        ctx.push_hit(c, UiAction::SelectTab(NavTab::Performance), HitCursor::Hand);
+    }
+
+    // 4. 局域网 IP & 系统代理（点击一键复制局域网 IP）
+    {
+        let c = cell_rect(3);
+        let hovered = ctx.is_hovered(c);
+        if hovered {
+            ctx.painter.fill_rounded_rect(c, 6.0, ctx.theme.hover);
+        }
+        ctx.painter.draw_text(
+            "局域网 IP",
+            Rect::new(c.x + 8.0, c.y + 4.0, 62.0, 15.0),
+            FontStyle::Caption,
+            TextAlign::Left,
+            ctx.theme.text_3,
+        );
+        ctx.painter.draw_text(
+            "点击复制",
+            Rect::new(c.x + 68.0, c.y + 4.0, c.w - 76.0, 15.0),
+            FontStyle::Caption,
+            TextAlign::Right,
+            if hovered {
+                ctx.theme.accent
+            } else {
+                ctx.theme.text_3
+            },
+        );
+        let ip_display = if host.lan_ip.is_empty() {
+            "127.0.0.1"
+        } else {
+            host.lan_ip.as_str()
+        };
+        ctx.painter.draw_text(
+            ip_display,
+            Rect::new(c.x + 8.0, c.y + 21.0, c.w - 16.0, 18.0),
+            FontStyle::SmallMedium,
+            TextAlign::Left,
+            ctx.theme.text_1,
+        );
+        let proxy_lbl = if host.proxy_summary.is_empty() {
+            "代理: 检测中".to_owned()
+        } else {
+            format!("代理: {}", host.proxy_summary)
+        };
+        ctx.painter.draw_text(
+            &proxy_lbl,
+            Rect::new(c.x + 8.0, c.y + 40.0, c.w - 16.0, 15.0),
+            FontStyle::Caption,
+            TextAlign::Left,
+            if host.proxy_enabled {
+                ctx.theme.amber
+            } else {
+                ctx.theme.text_3
+            },
+        );
+        ctx.push_hit(
+            c,
+            UiAction::HomeCopyText("局域网 IP".to_owned(), ip_display.to_owned()),
+            HitCursor::Hand,
+        );
+    }
+
+    // 5. 系统活跃度（宽屏显示第 5 列：进程 / 线程 / 句柄 / 监听端口）
+    if cols >= 5 {
+        let c = cell_rect(4);
+        if ctx.is_hovered(c) {
+            ctx.painter.fill_rounded_rect(c, 6.0, ctx.theme.hover);
+        }
+        ctx.painter.draw_text(
+            "系统活跃度",
+            Rect::new(c.x + 8.0, c.y + 4.0, 72.0, 15.0),
+            FontStyle::Caption,
+            TextAlign::Left,
+            ctx.theme.text_3,
+        );
+        ctx.painter.draw_text(
+            &format!("监听 {}", state.ports.listening_count),
+            Rect::new(c.x + 76.0, c.y + 4.0, c.w - 84.0, 15.0),
+            FontStyle::Caption,
+            TextAlign::Right,
+            ctx.theme.text_2,
+        );
+        ctx.painter.draw_text(
+            &format!("{} 进程 · {} 线程", host.process_count, host.thread_count),
+            Rect::new(c.x + 8.0, c.y + 21.0, c.w - 16.0, 18.0),
+            FontStyle::SmallMedium,
+            TextAlign::Left,
+            ctx.theme.text_1,
+        );
+        ctx.painter.draw_text(
+            &format!(
+                "句柄 {} · 托管 {}",
+                host.handle_count,
+                state.projects.running_count + state.scripts.running_count
+            ),
+            Rect::new(c.x + 8.0, c.y + 40.0, c.w - 16.0, 15.0),
+            FontStyle::Caption,
+            TextAlign::Left,
+            ctx.theme.text_3,
+        );
+        ctx.push_hit(c, UiAction::SelectTab(NavTab::Processes), HitCursor::Hand);
+    }
+}
+
+/// 渲染首页快捷启动台：顶部本机实时概览 + 下方双栏（左项目 Top 10 / 右 2×2 实时概览与脚本 Top 3）
 pub fn draw_home_page(ctx: &mut DrawCtx<'_>, state: &AppState, area: Rect, scroll_y: f32) -> f32 {
     let gap = 14.0;
-    let right_w = 340.0f32.min(area.w * 0.34).max(270.0);
+    let host_h = 108.0;
+    let top_y = area.y - scroll_y;
+    draw_host_overview_card(ctx, state, Rect::new(area.x, top_y, area.w, host_h));
+
+    let body_y = top_y + host_h + 12.0;
+    let right_w = (area.w * 0.34).clamp(290.0, 520.0);
     let left_w = (area.w - right_w - gap).max(320.0);
 
     // ==================== 左侧主面板：项目启动排行 Top 10 ====================
     let top_projs = state.home_project_rank_top10();
-    let left_h = (116.0 + (top_projs.len().max(1) as f32) * 56.0 + 18.0).max(area.h - 4.0);
-    let left_r = Rect::new(area.x, area.y - scroll_y, left_w, left_h);
+    let left_h = (116.0 + (top_projs.len().max(1) as f32) * 56.0 + 18.0)
+        .max((area.h - host_h - 16.0).max(260.0));
+    let left_r = Rect::new(area.x, body_y, left_w, left_h);
     ctx.card(left_r);
 
     // 面板头部
@@ -264,7 +736,7 @@ pub fn draw_home_page(ctx: &mut DrawCtx<'_>, state: &AppState, area: Rect, scrol
 
     // ==================== 右侧轨：2×2 状态概览 + 脚本启动前三 Top 3 ====================
     let rx0 = area.x + left_w + gap;
-    let mut ry = area.y - scroll_y;
+    let mut ry = body_y;
     let tile_w = (right_w - 10.0) * 0.5;
     let tile_h = 84.0;
 
@@ -418,20 +890,36 @@ pub fn draw_home_page(ctx: &mut DrawCtx<'_>, state: &AppState, area: Rect, scrol
                 ctx.theme.text_3
             };
             ctx.painter.fill_circle(sr.x + 32.0, sr.y + 17.0, 3.5, dc);
+            let has_url = s.runtime.access_urls.first().is_some();
+            let text_w = (sr.w - if has_url { 162.0 } else { 110.0 }).max(60.0);
             ctx.painter.draw_text(
                 &s.name,
-                Rect::new(sr.x + 42.0, sr.y + 6.0, sr.w - 110.0, 20.0),
+                Rect::new(sr.x + 42.0, sr.y + 6.0, text_w, 20.0),
                 FontStyle::SmallMedium,
                 TextAlign::Left,
                 ctx.theme.text_1,
             );
+            let sub_lbl = if s.auto_start {
+                format!("{} · 自启 · 启动 {} 次", s.runtime.state_label, s.launch_count)
+            } else {
+                format!("{} · 启动 {} 次", s.runtime.state_label, s.launch_count)
+            };
             ctx.painter.draw_text(
-                &format!("{} · 启动 {} 次", s.runtime.state_label, s.launch_count),
-                Rect::new(sr.x + 42.0, sr.y + 26.0, sr.w - 110.0, 16.0),
+                &sub_lbl,
+                Rect::new(sr.x + 42.0, sr.y + 26.0, text_w, 16.0),
                 FontStyle::Caption,
                 TextAlign::Left,
                 ctx.theme.text_3,
             );
+            if let Some(url) = s.runtime.access_urls.first() {
+                ctx.button(
+                    Rect::new(sr.x + sr.w - 110.0, sr.y + 12.0, 48.0, 26.0),
+                    "打开",
+                    BtnKind::Secondary,
+                    true,
+                    UiAction::ScriptOpenUrl(url.clone()),
+                );
+            }
             if running {
                 ctx.button(
                     Rect::new(sr.x + sr.w - 58.0, sr.y + 12.0, 52.0, 26.0),
@@ -453,5 +941,7 @@ pub fn draw_home_page(ctx: &mut DrawCtx<'_>, state: &AppState, area: Rect, scrol
         }
     }
 
-    left_h.max((ry - (area.y - scroll_y)) + bat_card_h) + 20.0
+    let left_bottom = (body_y - top_y) + left_h;
+    let right_bottom = (ry - top_y) + bat_card_h;
+    left_bottom.max(right_bottom) + 20.0
 }

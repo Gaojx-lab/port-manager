@@ -32,6 +32,37 @@ pub struct ProcessInfoVO {
     pub protect_reason: String,
 }
 
+/// 本地固定磁盘分区空间快照
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DiskSpaceVO {
+    pub mount: String,
+    pub used_gb: f64,
+    pub total_gb: f64,
+    pub free_gb: f64,
+    pub used_percent: f64,
+}
+
+/// 首页本机常用状态与开机时长概览
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct HostOverviewVO {
+    pub hostname: String,
+    pub username: String,
+    pub os_version: String,
+    pub arch: String,
+    pub cpu_model: String,
+    pub uptime_seconds: u64,
+    pub boot_time: String,
+    pub lan_ip: String,
+    pub proxy_enabled: bool,
+    pub proxy_summary: String,
+    pub process_count: u32,
+    pub thread_count: u32,
+    pub handle_count: u32,
+    pub disks: Vec<DiskSpaceVO>,
+}
+
 /// 整机 CPU 与物理内存实时遥测及 60s 滚动历史曲线
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -44,6 +75,7 @@ pub struct SystemTelemetryVO {
     pub cpu_history: Vec<f64>,
     pub memory_history: Vec<f64>,
     pub sampled_at_ms: i64,
+    pub host: HostOverviewVO,
 }
 
 /// 单条端口与网络连接绑定展示模型
@@ -202,6 +234,10 @@ pub struct ScriptConfigItem {
     pub path: String,
     pub custom_ports: Vec<u16>,
     pub learned_ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub access_url: String,
+    #[serde(default)]
+    pub auto_start: bool,
     pub notes: String,
     pub launch_count: u32,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -216,6 +252,8 @@ pub struct SaveScriptRequest {
     pub name: String,
     pub path: String,
     pub custom_ports: Vec<u16>,
+    pub access_url: String,
+    pub auto_start: bool,
     pub notes: String,
 }
 
@@ -237,6 +275,7 @@ pub struct ScriptStaticProfileVO {
     pub delay_seconds: u32,
     pub service_kind: String,
     pub inferred_ports: Vec<u16>,
+    pub inferred_urls: Vec<String>,
     pub script_preview: String,
 }
 
@@ -250,6 +289,7 @@ pub struct ScriptRuntimeVO {
     pub active_pids: Vec<u32>,
     pub processes: Vec<ProcessInfoVO>,
     pub listening_ports: Vec<u16>,
+    pub access_urls: Vec<String>,
     pub established_count: usize,
     pub remote_endpoints: Vec<String>,
     pub total_memory_mb: f64,
@@ -267,6 +307,8 @@ pub struct ScriptItemVO {
     pub name: String,
     pub path: String,
     pub expected_ports: Vec<u16>,
+    pub access_url: String,
+    pub auto_start: bool,
     pub notes: String,
     pub launch_count: u32,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -297,6 +339,7 @@ pub struct ScriptListResponseVO {
     pub running_count: usize,
     pub starting_count: usize,
     pub error_count: usize,
+    pub auto_start_count: usize,
     pub port_owner_map: BTreeMap<u16, String>,
     pub items: Vec<ScriptItemVO>,
 }
@@ -736,6 +779,14 @@ pub struct UiSettings {
     pub auto_clean_threshold_pct: u8,
     /// 内存定时自动清理间隔（分钟，0=关闭）
     pub auto_clean_interval_min: u32,
+    /// 本机定时重启模式（"off" | "countdown" | "daily"）
+    pub reboot_mode: String,
+    /// 本机定时重启目标 Unix 时间戳（秒）
+    pub reboot_target_epoch: i64,
+    /// 每天定点重启时间（HH:MM，如 "04:00"）
+    pub reboot_daily_time: String,
+    /// 上次自定义倒计时分钟数（用于弹窗回显）
+    pub reboot_last_interval_min: u32,
 }
 
 impl Default for UiSettings {
@@ -751,6 +802,10 @@ impl Default for UiSettings {
             pill_y: None,
             auto_clean_threshold_pct: 0,
             auto_clean_interval_min: 0,
+            reboot_mode: "off".to_owned(),
+            reboot_target_epoch: 0,
+            reboot_daily_time: "04:00".to_owned(),
+            reboot_last_interval_min: 60,
         }
     }
 }
