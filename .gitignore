@@ -1,0 +1,10 @@
+/target/
+/dist/
+/plan.md
+/.cargo/config.toml
+.env
+.env.*
+*.log
+*.tmp
+*.res
+*.o

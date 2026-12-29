@@ -1,0 +1,25 @@
+[package]
+name = "pm-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "port-manager"
+path = "src/main.rs"
+
+[dependencies]
+pm-core = { workspace = true }
+pm-state = { workspace = true }
+pm-win32 = { workspace = true }
+pm-ui = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+windows-core = { workspace = true }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
