@@ -13,12 +13,13 @@ use windows::Win32::Foundation::{
     LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_CLOAK, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmFlush,
+    DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
+    MonitorFromWindow, PAINTSTRUCT, ScreenToClient, UpdateWindow,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -161,6 +162,7 @@ struct MainWndState {
     tracking_leave: Cell<bool>,
     taskbar_created_msg: u32,
     last_mouse_dip: Cell<(f32, f32)>,
+    cloaked_until_first_paint: Cell<bool>,
 }
 
 // ==================== DPI 与坐标换算 ====================
@@ -267,6 +269,27 @@ pub fn set_window_dark_mode(hwnd: HWND, dark: bool) {
             size_of::<BOOL>() as u32,
         );
     }
+}
+
+pub(crate) fn set_window_cloaked(hwnd: HWND, cloaked: bool) {
+    let val: BOOL = BOOL::from(cloaked);
+    // SAFETY: toggling DWMWA_CLOAK on our own top-level HWND to prevent unpainted first-frame flash.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            (&val as *const BOOL).cast(),
+            size_of::<BOOL>() as u32,
+        );
+    }
+}
+
+pub(crate) fn uncloak_after_present(hwnd: HWND) {
+    // SAFETY: waiting for DWM to latch the just-presented Direct2D frame before uncloaking.
+    unsafe {
+        let _ = DwmFlush();
+    }
+    set_window_cloaked(hwnd, false);
 }
 
 pub fn show_and_focus_window(hwnd: HWND) {
@@ -693,6 +716,7 @@ pub fn run_window<H: WindowHandler>(cfg: WindowConfig, handler: H) -> Result<(),
             tracking_leave: Cell::new(false),
             taskbar_created_msg,
             last_mouse_dip: Cell::new((0.0, 0.0)),
+            cloaked_until_first_paint: Cell::new(true),
         });
         let state_ptr = Box::into_raw(state);
 
@@ -745,8 +769,14 @@ pub fn run_window<H: WindowHandler>(cfg: WindowConfig, handler: H) -> Result<(),
         DragAcceptFiles(hwnd, true);
         let _ = SetTimer(Some(hwnd), TICK_TIMER_ID, 250, None);
 
+        set_window_cloaked(hwnd, true);
         if !cfg.start_minimized {
             let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            let _ = UpdateWindow(hwnd);
+            if (*state_ptr).cloaked_until_first_paint.replace(false) {
+                uncloak_after_present(hwnd);
+            }
         }
         (hwnd, state_ptr)
     };
@@ -937,11 +967,21 @@ unsafe extern "system" fn main_wnd_proc(
             unsafe {
                 let _ = BeginPaint(hwnd, &mut ps);
             }
-            if let Ok(mut hdl) = state.handler.try_borrow_mut() {
+            let painted = if let Ok(mut hdl) = state.handler.try_borrow_mut() {
                 hdl.on_paint(hwnd);
-            }
+                true
+            } else {
+                false
+            };
             unsafe {
                 let _ = EndPaint(hwnd, &ps);
+            }
+            if painted
+                && state.cloaked_until_first_paint.get()
+                && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+            {
+                state.cloaked_until_first_paint.set(false);
+                uncloak_after_present(hwnd);
             }
             LRESULT(0)
         }

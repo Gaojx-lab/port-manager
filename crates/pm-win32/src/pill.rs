@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromWindow, PAINTSTRUCT,
+    MonitorFromWindow, PAINTSTRUCT, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -41,6 +41,7 @@ struct PillState {
     moved_during_drag: Cell<bool>,
     drag_start_cursor: Cell<POINT>,
     drag_start_win: Cell<POINT>,
+    cloaked_until_first_paint: Cell<bool>,
 }
 
 fn ensure_pill_class() -> Vec<u16> {
@@ -102,6 +103,7 @@ pub fn create_pill_window<H: PillHandler>(
         moved_during_drag: Cell::new(false),
         drag_start_cursor: Cell::new(POINT::default()),
         drag_start_win: Cell::new(POINT::default()),
+        cloaked_until_first_paint: Cell::new(true),
     });
     let state_ptr = Box::into_raw(state);
 
@@ -138,7 +140,14 @@ pub fn create_pill_window<H: PillHandler>(
             (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
             size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
         );
+        crate::set_window_cloaked(hwnd, true);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        let _ = UpdateWindow(hwnd);
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PillState;
+        if !ptr.is_null() && (*ptr).cloaked_until_first_paint.replace(false) {
+            crate::uncloak_after_present(hwnd);
+        }
     }
     Some(hwnd)
 }
@@ -215,11 +224,17 @@ unsafe extern "system" fn pill_wnd_proc(
                 let _ = BeginPaint(hwnd, &mut ps);
                 GetDpiForWindow(hwnd).max(96)
             };
-            if let Ok(mut hdl) = state.handler.try_borrow_mut() {
+            let painted = if let Ok(mut hdl) = state.handler.try_borrow_mut() {
                 hdl.on_pill_paint(hwnd, dpi);
-            }
+                true
+            } else {
+                false
+            };
             unsafe {
                 let _ = EndPaint(hwnd, &ps);
+            }
+            if painted && state.cloaked_until_first_paint.replace(false) {
+                crate::uncloak_after_present(hwnd);
             }
             LRESULT(0)
         }
