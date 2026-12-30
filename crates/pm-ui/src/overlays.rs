@@ -792,7 +792,7 @@ fn draw_project_form_modal(
 
     // 2: 启动命令
     ctx.painter.draw_text("启动命令 *", Rect::new(r.x + 18.0, y, lw, 16.0), FontStyle::Caption, TextAlign::Left, ctx.theme.text_2);
-    ctx.text_input(state, Rect::new(r.x + 18.0, y + 18.0, lw, 28.0), InputSlot::FormField2, "如 pnpm run dev / mvn spring-boot:run / go run .", false, false);
+    ctx.text_input(state, Rect::new(r.x + 18.0, y + 18.0, lw, 28.0), InputSlot::FormField2, "如 pnpm run dev / mvn spring-boot:run / cargo run / python main.py / go run .", false, false);
     y += 54.0;
 
     // 3 & 4: 预期端口 + 指定 JAVA_HOME
@@ -835,9 +835,9 @@ fn draw_script_form_modal(
         ctx,
         r,
         if sf.id.is_empty() {
-            "添加 BAT 脚本服务"
+            "添加托管脚本"
         } else {
-            "编辑 BAT 脚本配置"
+            "编辑托管脚本"
         },
         "支持 .bat / .cmd / .lnk 快捷方式，支持自启动与前端地址快速打开",
     );

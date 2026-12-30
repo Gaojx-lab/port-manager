@@ -98,38 +98,58 @@ impl<'a> DrawCtx<'a> {
                     self.theme.border
                 }),
             ),
-            BtnKind::Danger => (
-                if hovered {
-                    self.theme.danger
+            BtnKind::Danger => {
+                if !enabled {
+                    (
+                        D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
+                        self.theme.text_3,
+                        Some(self.theme.border),
+                    )
                 } else {
-                    self.theme.danger_soft
-                },
-                if hovered {
-                    self.theme.accent_inv
+                    (
+                        if hovered {
+                            self.theme.danger
+                        } else {
+                            self.theme.danger_soft
+                        },
+                        if hovered {
+                            self.theme.accent_inv
+                        } else {
+                            self.theme.danger
+                        },
+                        Some(D2D1_COLOR_F {
+                            a: if hovered { 0.55 } else { 0.28 },
+                            ..self.theme.danger
+                        }),
+                    )
+                }
+            }
+            BtnKind::Success => {
+                if !enabled {
+                    (
+                        D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
+                        self.theme.text_3,
+                        Some(self.theme.border),
+                    )
                 } else {
-                    self.theme.danger
-                },
-                Some(D2D1_COLOR_F {
-                    a: if hovered { 0.55 } else { 0.28 },
-                    ..self.theme.danger
-                }),
-            ),
-            BtnKind::Success => (
-                if hovered {
-                    self.theme.success
-                } else {
-                    self.theme.success_soft
-                },
-                if hovered {
-                    self.theme.accent_inv
-                } else {
-                    self.theme.success
-                },
-                Some(D2D1_COLOR_F {
-                    a: if hovered { 0.55 } else { 0.28 },
-                    ..self.theme.success
-                }),
-            ),
+                    (
+                        if hovered {
+                            self.theme.success
+                        } else {
+                            self.theme.success_soft
+                        },
+                        if hovered {
+                            self.theme.accent_inv
+                        } else {
+                            self.theme.success
+                        },
+                        Some(D2D1_COLOR_F {
+                            a: if hovered { 0.55 } else { 0.28 },
+                            ..self.theme.success
+                        }),
+                    )
+                }
+            }
             BtnKind::Ghost => (
                 if hovered {
                     self.theme.hover
@@ -182,6 +202,38 @@ impl<'a> DrawCtx<'a> {
             FontStyle::SmallMedium,
             TextAlign::Center,
             fg,
+        );
+        if enabled {
+            self.push_hit(rect, action, HitCursor::Hand);
+        }
+    }
+
+    pub fn icon_button(
+        &mut self,
+        rect: Rect,
+        glyph: IconGlyph,
+        icon_size: f32,
+        enabled: bool,
+        action: UiAction,
+    ) {
+        let hovered = enabled && self.is_hovered(rect);
+        if hovered {
+            self.painter
+                .fill_rounded_rect(rect, self.theme.control_radius, self.theme.hover);
+        }
+        let col = if !enabled {
+            self.theme.text_3
+        } else if hovered {
+            self.theme.text_1
+        } else {
+            self.theme.text_2
+        };
+        self.painter.draw_icon(
+            glyph,
+            rect.x + rect.w * 0.5,
+            rect.y + rect.h * 0.5,
+            icon_size,
+            col,
         );
         if enabled {
             self.push_hit(rect, action, HitCursor::Hand);
@@ -439,11 +491,13 @@ impl<'a> DrawCtx<'a> {
     }
 
     pub fn draw_scrollbar(&self, viewport: Rect, content_h: f32, scroll_y: f32) {
-        if content_h <= viewport.h + 2.0 {
+        if viewport.h <= 12.0 || content_h <= viewport.h + 2.0 {
             return;
         }
         let track_x = viewport.x + viewport.w - 6.0;
-        let thumb_h = ((viewport.h / content_h) * viewport.h).clamp(28.0, viewport.h - 8.0);
+        let max_thumb = (viewport.h - 8.0).max(8.0);
+        let min_thumb = 28.0f32.min(max_thumb);
+        let thumb_h = ((viewport.h / content_h) * viewport.h).clamp(min_thumb, max_thumb);
         let max_scroll = (content_h - viewport.h).max(1.0);
         let frac = (scroll_y / max_scroll).clamp(0.0, 1.0);
         let thumb_y = viewport.y + frac * (viewport.h - thumb_h);

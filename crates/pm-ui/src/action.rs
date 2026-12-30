@@ -83,6 +83,11 @@ pub enum UiAction {
     ProjStartGroup(String),
     ProjStopGroup(String),
     ProjDeleteGroup(String),
+    ProjBatchStartIds(Vec<String>),
+    ProjBatchStopIds(Vec<String>),
+    ProjOpenNodeMenu(String),
+    ProjOpenServiceMenu(String),
+    ProjSelectService(String),
     ProjPickDir,
     ProjOpenManualAdd,
     ProjOpenEdit(String),
@@ -115,6 +120,8 @@ pub enum UiAction {
     ScriptOpenLogs(String),
     ScriptOpenUrl(String),
     ScriptOpenExplorer(String),
+    ScriptOpenMenu(String),
+    ScriptSelect(String),
 
     // 端口与进程监控
     PortSetView(PortViewMode),

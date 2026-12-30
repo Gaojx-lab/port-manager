@@ -1,5 +1,6 @@
 //! `pm-state`: 纯 Rust 应用状态仓、筛选/排序/分组/排行榜投影与 CSV 导出（不调用 Win32）。
 
+pub mod project_tree;
 pub mod text_input;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -14,6 +15,9 @@ use pm_core::{
     SystemTelemetryVO, UiSettings, V2RayNInventoryVO, V2RayNNodeVO, WindowsServiceVO,
 };
 
+pub use project_tree::{
+    ProjectTreeBuilt, ProjectTreeNode, ProjectTreeNodeKind, ProjectTreeStats, build_project_tree,
+};
 pub use text_input::{CaretMove, InputSlot, TextField, TextInputManager};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -52,52 +56,52 @@ impl NavTab {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Home => "首页",
-            Self::Projects => "项目启动器",
-            Self::Scripts => "脚本服务",
-            Self::Ports => "端口与进程",
-            Self::Processes => "进程管理",
-            Self::Performance => "性能监控",
-            Self::Startup => "开机启动项",
-            Self::Services => "Windows 服务",
-            Self::Memory => "内存清理",
-            Self::FileLock => "文件解锁",
-            Self::Purity => "节点纯度",
-            Self::Settings => "设置",
+            Self::Home => "工作台",
+            Self::Projects => "本地工程",
+            Self::Scripts => "托管脚本",
+            Self::Ports => "端口监听",
+            Self::Processes => "活动进程",
+            Self::Performance => "实时遥测",
+            Self::Startup => "自启管理",
+            Self::Services => "系统服务",
+            Self::Memory => "内存优化",
+            Self::FileLock => "占用解锁",
+            Self::Purity => "网络体检",
+            Self::Settings => "偏好设置",
         }
     }
 
     pub const fn short_label(self) -> &'static str {
         match self {
-            Self::Home => "首页",
-            Self::Projects => "项目",
+            Self::Home => "工作台",
+            Self::Projects => "工程",
             Self::Scripts => "脚本",
             Self::Ports => "端口",
             Self::Processes => "进程",
-            Self::Performance => "性能",
-            Self::Startup => "启动",
+            Self::Performance => "遥测",
+            Self::Startup => "自启",
             Self::Services => "服务",
             Self::Memory => "内存",
             Self::FileLock => "解锁",
-            Self::Purity => "纯度",
+            Self::Purity => "体检",
             Self::Settings => "设置",
         }
     }
 
     pub const fn subtitle(self) -> &'static str {
         match self {
-            Self::Home => "高频项目启动排行榜与全局运行概览，支持单项直启与多选启停",
-            Self::Projects => "多语言前后端项目树形管理、自动 JDK 注入与 Maven 增量秒开",
-            Self::Scripts => "静默无黑框 JobObject 托管 .bat / .cmd / .lnk 中间件脚本与日志关联",
-            Self::Ports => "IPv4 端口与进程实时遥测、60s 曲线、单连接断开与进程能效调度",
-            Self::Processes => "对标 Velt 进程管理：按应用聚合 / 平铺 / 进程树三视图、通配符检索与深度检查器",
+            Self::Home => "高频服务速启、本机运行态势与常用脚本一览",
+            Self::Projects => "多语言前后端目录树管理、自动工具链注入与增量秒开",
+            Self::Scripts => "静默无黑框 JobObject 托管本地批处理、中间件脚本与日志关联",
+            Self::Ports => "本地端口监听实时洞察、60s 曲线、单连接断连与进程调度",
+            Self::Processes => "全系统进程按应用聚合 / 平铺 / 进程树三视图、通配符检索与深度检查器",
             Self::Performance => "多核 CPU 实时矩阵、物理/提交/内核池内存组成、磁盘与网卡 60s 吞吐曲线",
-            Self::Startup => "开机自启软件与注册表/启动文件夹管理：一键启停、新增与受保护项安全防护",
-            Self::Services => "Windows SCM 系统服务全量管理：检索、启动 / 停止 / 重启与修改启动类型",
-            Self::Memory => "物理与内核内存深度分析、温和/深度清理预设、阈值/定时自动清理与历史记录",
-            Self::FileLock => "基于 RestartManager 与进程工作区双轨排查锁死文件/目录并一键解锁",
-            Self::Purity => "代理出口多源 IP 纯净度、DNS/IPv6 泄漏、12 项平台解锁与 v2rayN 批量评测",
-            Self::Settings => "三套像素级原生主题（Paper / Fluent / Neutral）、桌面浮窗、全局热键与备份恢复",
+            Self::Startup => "管理系统登录自启项、注册表/启动文件夹条目与受保护项防护",
+            Self::Services => "Windows 后台服务全量管理：检索、启停重启与修改启动策略",
+            Self::Memory => "物理与内核内存深度分析、轻度/深度优化预设、阈值与定时自动释放",
+            Self::FileLock => "基于 RestartManager 与进程工作区双轨定位锁死文件/目录并一键解锁",
+            Self::Purity => "出口 IP 纯净度评分、DNS/IPv6 泄漏检测、12 项平台解锁与 v2rayN 批量评测",
+            Self::Settings => "外观主题（Paper / Fluent / Neutral）、桌面浮窗、热键、定时重启与配置备份",
         }
     }
 
@@ -936,25 +940,50 @@ impl AppState {
 
     // ==================== 项目启动器分组/树形投影 ====================
 
-    pub fn project_groups(&self) -> Vec<ProjectGroupView> {
+    pub fn filtered_projects(&self) -> Vec<ProjectItemVO> {
         let kw = self.proj_search.trim().to_ascii_lowercase();
-        let mut grouped: BTreeMap<String, Vec<ProjectItemVO>> = BTreeMap::new();
-        for p in &self.projects.items {
-            let cat_ok = match self.proj_cat {
+        self.projects
+            .items
+            .iter()
+            .filter(|p| match self.proj_cat {
                 ProjCatFilter::All => true,
                 ProjCatFilter::Fav => p.favorite,
                 ProjCatFilter::Frontend => p.category == "frontend",
                 ProjCatFilter::Backend => p.category != "frontend",
-            };
-            if !cat_ok || (!kw.is_empty() && !project_matches_kw(p, &kw)) {
-                continue;
-            }
+            })
+            .filter(|p| kw.is_empty() || project_matches_kw(p, &kw))
+            .cloned()
+            .collect()
+    }
+
+    pub fn project_tree(&self) -> ProjectTreeBuilt {
+        build_project_tree(&self.filtered_projects())
+    }
+
+    pub fn is_tree_node_collapsed(&self, node: &ProjectTreeNode) -> bool {
+        if !self.proj_search.trim().is_empty() {
+            return false;
+        }
+        self.collapsed_proj_groups.contains(&node.id)
+            || (!node.root_dir.is_empty() && self.collapsed_proj_groups.contains(&node.root_dir))
+    }
+
+    pub fn is_flat_group_collapsed(&self, root_dir: &str) -> bool {
+        if !self.proj_search.trim().is_empty() {
+            return false;
+        }
+        self.collapsed_proj_groups.contains(root_dir)
+    }
+
+    pub fn project_groups(&self) -> Vec<ProjectGroupView> {
+        let mut grouped: BTreeMap<String, Vec<ProjectItemVO>> = BTreeMap::new();
+        for p in self.filtered_projects() {
             let root = if p.root_dir.is_empty() {
                 p.work_dir.clone()
             } else {
                 p.root_dir.clone()
             };
-            grouped.entry(root).or_default().push(p.clone());
+            grouped.entry(root).or_default().push(p);
         }
 
         grouped
@@ -967,9 +996,14 @@ impl AppState {
                     .to_owned();
                 let running_count = items
                     .iter()
-                    .filter(|i| matches!(i.runtime.state.as_str(), "RUNNING" | "STARTING"))
+                    .filter(|i| {
+                        matches!(
+                            i.runtime.state.as_str(),
+                            "RUNNING" | "STARTING" | "INSTALLING"
+                        )
+                    })
                     .count();
-                let collapsed = self.collapsed_proj_groups.contains(&root_dir);
+                let collapsed = self.is_flat_group_collapsed(&root_dir);
                 ProjectGroupView {
                     root_dir,
                     group_name,
@@ -1302,67 +1336,67 @@ impl AppState {
         let mut cmds = vec![
             PaletteCommand {
                 id: "nav:home".into(),
-                title: "前往 首页快捷启动台".into(),
-                subtitle: "高频项目排行榜与全局状态概览".into(),
+                title: "前往 工作台".into(),
+                subtitle: "高频服务速启与全局运行态势".into(),
                 shortcut: "Alt+1".into(),
             },
             PaletteCommand {
                 id: "nav:projects".into(),
-                title: "前往 项目启动器".into(),
-                subtitle: "多语言前后端项目树形管理与 Maven 秒开".into(),
+                title: "前往 本地工程".into(),
+                subtitle: "多语言前后端目录树管理与增量秒开".into(),
                 shortcut: "Alt+2".into(),
             },
             PaletteCommand {
                 id: "nav:scripts".into(),
-                title: "前往 BAT 脚本服务".into(),
-                subtitle: "静默无黑框托管中间件与日志关联".into(),
+                title: "前往 托管脚本".into(),
+                subtitle: "静默托管本地批处理与中间件脚本".into(),
                 shortcut: "Alt+3".into(),
             },
             PaletteCommand {
                 id: "nav:ports".into(),
-                title: "前往 端口与进程监控".into(),
-                subtitle: "60s 性能曲线、连接断连与进程调度".into(),
+                title: "前往 端口监听".into(),
+                subtitle: "实时端口洞察、连接断连与进程调度".into(),
                 shortcut: "Alt+4".into(),
             },
             PaletteCommand {
                 id: "nav:processes".into(),
-                title: "前往 进程管理 (Velt)".into(),
-                subtitle: "全系统进程按应用聚合 / 平铺 / 进程树与深度检查器".into(),
+                title: "前往 活动进程".into(),
+                subtitle: "按应用聚合 / 平铺 / 进程树与深度检查器".into(),
                 shortcut: "Alt+5".into(),
             },
             PaletteCommand {
                 id: "nav:performance".into(),
-                title: "前往 性能监控 (Velt)".into(),
-                subtitle: "多核 CPU 矩阵、内存组成、磁盘与网卡实时吞吐".into(),
+                title: "前往 实时遥测".into(),
+                subtitle: "多核 CPU 矩阵、内存组成、磁盘与网卡吞吐".into(),
                 shortcut: "Alt+6".into(),
             },
             PaletteCommand {
                 id: "nav:startup".into(),
-                title: "前往 开机启动项管理 (Velt)".into(),
-                subtitle: "管理注册表与启动文件夹自启程序".into(),
+                title: "前往 自启管理".into(),
+                subtitle: "管理注册表与启动文件夹登录自启项".into(),
                 shortcut: "Alt+7".into(),
             },
             PaletteCommand {
                 id: "nav:services".into(),
-                title: "前往 Windows 系统服务 (Velt)".into(),
-                subtitle: "启停重启系统服务与修改启动类型".into(),
+                title: "前往 系统服务".into(),
+                subtitle: "Windows 后台服务启停与启动策略管理".into(),
                 shortcut: "Alt+8".into(),
             },
             PaletteCommand {
                 id: "nav:memory".into(),
-                title: "前往 内存清理 (Velt)".into(),
-                subtitle: "物理/提交/缓存明细、温和与深度清理".into(),
+                title: "前往 内存优化".into(),
+                subtitle: "物理/提交/缓存明细、轻度与深度释放".into(),
                 shortcut: "Alt+9".into(),
             },
             PaletteCommand {
                 id: "act:clean-mem-gentle".into(),
-                title: "执行温和内存清理 (clean mem)".into(),
+                title: "执行轻度内存优化 (clean mem)".into(),
                 subtitle: "释放非受保护进程工作集与低优先级待机缓存".into(),
                 shortcut: String::new(),
             },
             PaletteCommand {
                 id: "act:clean-mem-deep".into(),
-                title: "执行深度内存清理 (clean mem deep)".into(),
+                title: "执行深度内存优化 (clean mem deep)".into(),
                 subtitle: "深度回收待机清单、修改页与系统文件缓存".into(),
                 shortcut: String::new(),
             },
@@ -1374,20 +1408,20 @@ impl AppState {
             },
             PaletteCommand {
                 id: "nav:filelock".into(),
-                title: "前往 文件与目录占用解锁器".into(),
+                title: "前往 占用解锁".into(),
                 subtitle: "RestartManager 定位锁死文件的进程".into(),
                 shortcut: String::new(),
             },
             PaletteCommand {
                 id: "nav:purity".into(),
-                title: "前往 代理节点纯度检测 & v2rayN".into(),
-                subtitle: "IP 纯度评分、DNS 泄漏与 12 项平台解锁".into(),
+                title: "前往 网络体检".into(),
+                subtitle: "IP 纯净度评分、DNS 泄漏与 12 项平台解锁".into(),
                 shortcut: String::new(),
             },
             PaletteCommand {
                 id: "nav:settings".into(),
-                title: "前往 设置与备份".into(),
-                subtitle: "切换三套原生主题、浅/深模式、浮窗与配置备份".into(),
+                title: "前往 偏好设置".into(),
+                subtitle: "外观主题、浅/深模式、浮窗、定时重启与备份".into(),
                 shortcut: "Ctrl+,".into(),
             },
             PaletteCommand {
@@ -1417,7 +1451,7 @@ impl AppState {
             PaletteCommand {
                 id: "act:pick-project".into(),
                 title: "选择项目文件夹自动识别并导入".into(),
-                subtitle: "支持 Vue/React/Spring Boot/Go/Python/.NET".into(),
+                subtitle: "支持 Vue/React/Spring Boot/Go/Rust/Python/.NET".into(),
                 shortcut: String::new(),
             },
             PaletteCommand {
@@ -1967,5 +2001,92 @@ mod tests {
         st.proc_search = "chr*".into();
         st.proc_view = ProcViewMode::Flat;
         assert_eq!(st.visible_process_rows().len(), 2);
+    }
+
+    #[test]
+    fn compact_project_tree_hierarchy_compression_and_search_expand() {
+        let mut st = AppState::from_settings(&UiSettings::default(), 100, true);
+        let mk = |id: &str, name: &str, root: &str, sub: &str, lang: &str, running: bool| {
+            let mut p = ProjectItemVO {
+                id: id.into(),
+                name: name.into(),
+                root_dir: root.into(),
+                work_dir: root.into(),
+                sub_module: sub.into(),
+                language: lang.into(),
+                ..Default::default()
+            };
+            p.runtime.state = if running { "RUNNING".into() } else { "STOPPED".into() };
+            p
+        };
+
+        st.projects.items = vec![
+            // D:\cd-work\cd-credit-platform：含 2 个 modules/* 服务（应建折叠子模块）+ 1 个 gateway/*（应压缩直出带前缀）
+            mk("c1", "auth-svc", r"D:\cd-work\cd-credit-platform", "modules/auth", "Java", true),
+            mk("c2", "credit-svc", r"D:\cd-work\cd-credit-platform", "modules/credit", "Java", false),
+            mk("c3", "gw-app", r"D:\cd-work\cd-credit-platform", "gateway/app", "Java", false),
+            // D:\cd-work\cheng_du_credit：2 个服务
+            mk("d1", "cdc-api", r"D:\cd-work\cheng_du_credit", "api", "Java", false),
+            mk("d2", "cdc-job", r"D:\cd-work\cheng_du_credit", "job", "Java", false),
+            // D:\sxt-work\smt：2 个服务
+            mk("s1", "smt-core", r"D:\sxt-work\smt", "core", "Java", false),
+            mk("s2", "smt-web", r"D:\sxt-work\smt", "web", "Node.js", false),
+            // D:\sxt-work\smt-web\*：两个单服务项目，共享 smt-web 工作区且各自直出为叶子
+            mk("w1", "shang_pin_fang_ent_web", r"D:\sxt-work\smt-web\shang_pin_fang_ent_web", "", "Node.js", false),
+            mk("w2", "shang_pin_fang_supervise_web", r"D:\sxt-work\smt-web\shang_pin_fang_supervise_web", "", "Node.js", true),
+            // D:\sxt-work\ydjg-service\backend：单链单服务，应直出在 D:\sxt-work 下并保留前缀 ydjg-service
+            mk("b1", "backend", r"D:\sxt-work\ydjg-service\backend", "", "Python", false),
+        ];
+
+        let built = st.project_tree();
+        // 单盘符 D:\ 自动解包 -> 顶层仅 2 个工作区：D:\cd-work 与 D:\sxt-work
+        assert_eq!(built.roots.len(), 2);
+        assert_eq!(built.roots[0].kind, ProjectTreeNodeKind::Workspace);
+        assert_eq!(built.roots[0].name, r"D:\cd-work");
+        assert_eq!(built.roots[0].stats.total, 5);
+        assert_eq!(built.roots[0].stats.active, 1);
+        assert_eq!(built.roots[0].active_ids, vec!["c1"]);
+        assert_eq!(built.roots[0].idle_ids.len(), 4);
+
+        // D:\cd-work -> [cd-credit-platform, cheng_du_credit]
+        assert_eq!(built.roots[0].children.len(), 2);
+        let plat = &built.roots[0].children[0];
+        assert_eq!(plat.kind, ProjectTreeNodeKind::Project);
+        assert_eq!(plat.name, "cd-credit-platform");
+        assert_eq!(plat.children.len(), 2);
+        assert_eq!(plat.children[0].kind, ProjectTreeNodeKind::Submodule);
+        assert_eq!(plat.children[0].name, "modules");
+        assert_eq!(plat.children[0].children.len(), 2);
+        assert_eq!(plat.children[1].kind, ProjectTreeNodeKind::Service);
+        assert_eq!(plat.children[1].name, "gw-app");
+        assert_eq!(plat.children[1].path_prefix, "gateway");
+
+        // D:\sxt-work -> [smt(Project), smt-web(Workspace -> 2 leaves), backend(Service with prefix ydjg-service)]
+        let sxt = &built.roots[1];
+        assert_eq!(sxt.kind, ProjectTreeNodeKind::Workspace);
+        assert_eq!(sxt.name, r"D:\sxt-work");
+        assert_eq!(sxt.stats.total, 5);
+        assert_eq!(sxt.stats.active, 1);
+        assert_eq!(sxt.children.len(), 3);
+        assert_eq!(sxt.children[0].kind, ProjectTreeNodeKind::Project);
+        assert_eq!(sxt.children[0].name, "smt");
+        assert_eq!(sxt.children[1].kind, ProjectTreeNodeKind::Workspace);
+        assert_eq!(sxt.children[1].name, "smt-web");
+        assert_eq!(sxt.children[1].children.len(), 2);
+        assert_eq!(sxt.children[1].children[0].kind, ProjectTreeNodeKind::Service);
+        assert_eq!(sxt.children[1].children[0].path_prefix, "");
+        assert_eq!(sxt.children[2].kind, ProjectTreeNodeKind::Service);
+        assert_eq!(sxt.children[2].name, "backend");
+        assert_eq!(sxt.children[2].path_prefix, "ydjg-service");
+
+        // 折叠与搜索自动展开 + 技术栈缩写与节点查找
+        assert_eq!(built.roots[0].stats.stack_tag, "Java");
+        assert_eq!(built.roots[1].children[1].stats.stack_tag, "Node/TS");
+        assert!(built.find_node(&built.roots[1].children[1].id).is_some());
+
+        st.collapsed_proj_groups = built.all_folder_ids.iter().cloned().collect();
+        assert!(st.is_tree_node_collapsed(&built.roots[0]));
+        st.proj_search = "backend".into();
+        assert!(!st.is_tree_node_collapsed(&built.roots[0]));
     }
 }

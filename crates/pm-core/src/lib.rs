@@ -378,4 +378,238 @@ mod tests {
         assert_eq!(sys_memory::memory_usage_percent(8_000, 16_000), 50);
         assert!(sys_memory::format_bytes_human(2 * 1024 * 1024 * 1024).contains("2.00 GB"));
     }
+
+    #[test]
+    fn rust_single_crate_workspace_and_port_detector() {
+        let tmp = std::env::temp_dir().join(store_util::generate_id("pm_rust_proj_test"));
+        let single_dir = tmp.join("axum-demo");
+        fs::create_dir_all(single_dir.join("src")).unwrap();
+        fs::write(
+            single_dir.join("Cargo.toml"),
+            "[package]\nname = \"axum-demo\"\nversion = \"0.1.0\"\n\n[dependencies]\naxum = \"0.8\"\n",
+        )
+        .unwrap();
+        fs::write(
+            single_dir.join("src").join("main.rs"),
+            "fn main() { let addr = \"127.0.0.1:8088\"; println!(\"{addr}\"); }\n",
+        )
+        .unwrap();
+
+        let insp_single = project_detector::inspect_directory(&single_dir.to_string_lossy()).unwrap();
+        assert_eq!(insp_single.candidates.len(), 1);
+        let c0 = &insp_single.candidates[0];
+        assert_eq!(c0.language, "Rust");
+        assert_eq!(c0.framework, "Rust (Axum)");
+        assert_eq!(c0.package_manager, "cargo");
+        assert_eq!(c0.default_command, "cargo run");
+        assert!(c0.available_scripts.iter().any(|s| s == "cargo run --release"));
+        assert_eq!(c0.inferred_ports, vec![8088]);
+
+        // Cargo Workspace（含 glob 展开、exclude、纯库 crate 跳过与自定义 [[bin]]）
+        let ws_dir = tmp.join("rust-ws");
+        fs::create_dir_all(ws_dir.join("crates").join("core-lib").join("src")).unwrap();
+        fs::create_dir_all(ws_dir.join("crates").join("api-srv").join("src")).unwrap();
+        fs::create_dir_all(ws_dir.join("crates").join("ignored").join("src")).unwrap();
+        fs::write(
+            ws_dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/ignored\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_dir.join("crates").join("core-lib").join("Cargo.toml"),
+            "[package]\nname = \"core-lib\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_dir.join("crates").join("core-lib").join("src").join("lib.rs"),
+            "pub fn ok() -> bool { true }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_dir.join("crates").join("api-srv").join("Cargo.toml"),
+            "[package]\nname = \"api-srv\"\nversion = \"0.1.0\"\n\n[[bin]]\nname = \"api-daemon\"\npath = \"src/main.rs\"\n\n[dependencies]\nactix-web = \"4\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_dir.join("crates").join("api-srv").join("src").join("main.rs"),
+            "fn main() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_dir.join("crates").join("api-srv").join(".env"),
+            "PORT=9090\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_dir.join("crates").join("ignored").join("Cargo.toml"),
+            "[package]\nname = \"ignored\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_dir.join("crates").join("ignored").join("src").join("main.rs"),
+            "fn main() {}\n",
+        )
+        .unwrap();
+
+        let insp_ws = project_detector::inspect_directory(&ws_dir.to_string_lossy()).unwrap();
+        assert_eq!(insp_ws.candidates.len(), 1);
+        let cw = &insp_ws.candidates[0];
+        assert_eq!(cw.name, "api-daemon");
+        assert_eq!(cw.sub_module, "crates/api-srv");
+        assert_eq!(cw.framework, "Rust (Actix Web)");
+        assert_eq!(cw.default_command, "cargo run -p api-srv --bin api-daemon");
+        assert_eq!(cw.inferred_ports, vec![9090]);
+
+        // 真实仓库自身识别校验：跳过 4 个纯库 crate，仅产出 port-manager 二进制
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let insp_self = project_detector::inspect_directory(&repo_root.to_string_lossy()).unwrap();
+        assert_eq!(insp_self.candidates.len(), 1);
+        assert_eq!(insp_self.candidates[0].language, "Rust");
+        assert_eq!(insp_self.candidates[0].sub_module, "crates/pm-app");
+        assert_eq!(
+            insp_self.candidates[0].default_command,
+            "cargo run -p pm-app --bin port-manager"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn python_uv_poetry_mixed_dir_and_toolchain_guards() {
+        assert!(toolchain::is_windows_store_python_alias(
+            r"C:\Users\Administrator\AppData\Local\Microsoft\WindowsApps\python.exe"
+        ));
+        assert!(!toolchain::is_windows_store_python_alias(
+            r"D:\Program Files\Python\Python312\python.exe"
+        ));
+
+        let tc = toolchain::refresh_toolchains();
+        assert!(!tc.cargo_bin.is_empty());
+        assert!(!tc.rustc_bin.is_empty());
+        assert!(!toolchain::is_windows_store_python_alias(&tc.python_bin));
+        let proc_env = toolchain::build_process_env("", &std::collections::BTreeMap::new(), &tc);
+        assert!(proc_env.iter().any(|(k, v)| k.eq_ignore_ascii_case("PYTHONIOENCODING") && v == "utf-8"));
+        assert!(proc_env.iter().any(|(k, v)| k.eq_ignore_ascii_case("PYTHONUNBUFFERED") && v == "1"));
+
+        let tmp = std::env::temp_dir().join(store_util::generate_id("pm_py_proj_test"));
+
+        // 1. FastAPI + uv + .env 端口推断
+        let uv_dir = tmp.join("fastapi-uv");
+        fs::create_dir_all(uv_dir.join("app")).unwrap();
+        fs::write(
+            uv_dir.join("pyproject.toml"),
+            "[project]\nname = \"demo-api\"\ndependencies = [\"fastapi\", \"uvicorn\"]\n",
+        )
+        .unwrap();
+        fs::write(uv_dir.join("uv.lock"), "version = 1\n").unwrap();
+        fs::write(uv_dir.join("app").join("main.py"), "app = object()\n").unwrap();
+        fs::write(uv_dir.join(".env"), "UVICORN_PORT=8011\n").unwrap();
+
+        let insp_uv = project_detector::inspect_directory(&uv_dir.to_string_lossy()).unwrap();
+        assert_eq!(insp_uv.candidates.len(), 1);
+        let cuv = &insp_uv.candidates[0];
+        assert_eq!(cuv.language, "Python");
+        assert_eq!(cuv.name, "demo-api");
+        assert_eq!(cuv.framework, "FastAPI (Uvicorn)");
+        assert_eq!(cuv.inferred_ports, vec![8011]);
+        assert!(cuv.default_command.contains("uvicorn app.main:app"));
+        assert!(cuv.default_command.contains("--port 8011"));
+        if !tc.uv_bin.is_empty() {
+            assert_eq!(cuv.package_manager, "uv");
+            assert_eq!(cuv.install_command, "uv sync");
+            assert!(!cuv.deps_installed);
+        }
+
+        // 2. 同目录 Node + Python 混合项目不互相覆盖
+        let mixed_dir = tmp.join("mixed-django-web");
+        fs::create_dir_all(&mixed_dir).unwrap();
+        fs::write(
+            mixed_dir.join("package.json"),
+            r#"{"name":"mixed-web","scripts":{"dev":"vite --port 5175"},"devDependencies":{"vite":"^5.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(mixed_dir.join("manage.py"), "# django\n").unwrap();
+        fs::write(mixed_dir.join("requirements.txt"), "django==5.1\n").unwrap();
+
+        let insp_mix = project_detector::inspect_directory(&mixed_dir.to_string_lossy()).unwrap();
+        assert_eq!(insp_mix.candidates.len(), 2);
+        assert!(insp_mix.candidates.iter().any(|c| c.language.contains("Node")));
+        let py_c = insp_mix
+            .candidates
+            .iter()
+            .find(|c| c.language == "Python")
+            .expect("mixed dir should detect Python");
+        assert_eq!(py_c.framework, "Django");
+        assert_eq!(py_c.sub_module, "python");
+
+        // 3. pyproject.toml [project.scripts] 无根目录 main.py 也能识别
+        let script_dir = tmp.join("poetry-cli-svc");
+        fs::create_dir_all(&script_dir).unwrap();
+        fs::write(
+            script_dir.join("pyproject.toml"),
+            "[project]\nname = \"svc-cli\"\n\n[project.scripts]\nstart-svc = \"svc_pkg.server:run\"\n\n[tool.poetry]\nname = \"svc-cli\"\n",
+        )
+        .unwrap();
+        fs::write(script_dir.join("poetry.lock"), "# lock\n").unwrap();
+        let insp_po = project_detector::inspect_directory(&script_dir.to_string_lossy()).unwrap();
+        assert_eq!(insp_po.candidates.len(), 1);
+        assert_eq!(insp_po.candidates[0].language, "Python");
+        if !tc.poetry_bin.is_empty() {
+            assert_eq!(insp_po.candidates[0].package_manager, "poetry");
+            assert_eq!(insp_po.candidates[0].default_command, "poetry run start-svc");
+            assert_eq!(insp_po.candidates[0].install_command, "poetry install");
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn umbrella_dir_detects_both_backend_and_custom_named_frontend() {
+        let tmp = std::env::temp_dir().join(store_util::generate_id("pm_umbrella_test"));
+        let back_dir = tmp.join("backend");
+        let front_dir = tmp.join("zsjgjgd");
+        let doc_dir = tmp.join("doc");
+        fs::create_dir_all(&back_dir).unwrap();
+        fs::create_dir_all(&front_dir).unwrap();
+        fs::create_dir_all(&doc_dir).unwrap();
+
+        fs::write(back_dir.join("go.mod"), "module example.com/demo\n\ngo 1.23\n").unwrap();
+        fs::write(back_dir.join("main.go"), "package main\nfunc main() {}\n").unwrap();
+        fs::write(
+            front_dir.join("package.json"),
+            r#"{"name":"zsjgjgd","scripts":{"dev":"vite"},"dependencies":{"vue":"^3.4.0"},"devDependencies":{"vite":"^5.2.0"}}"#,
+        )
+        .unwrap();
+
+        let insp = project_detector::inspect_directory(&tmp.to_string_lossy()).unwrap();
+        assert_eq!(insp.candidates.len(), 2);
+        assert!(insp.candidates.iter().any(|c| c.category == "backend" && c.language == "Go"));
+        assert!(
+            insp.candidates
+                .iter()
+                .any(|c| c.category == "frontend" && c.name == "zsjgjgd" && c.sub_module == "zsjgjgd")
+        );
+        let _ = fs::remove_dir_all(&tmp);
+
+        // 本机真实目录回归校验：D:\sxt-work\ydjg-service 同时识别 backend 与 zsjgjgd
+        let real_ydjg = Path::new(r"D:\sxt-work\ydjg-service");
+        if real_ydjg.is_dir() {
+            let real_insp = project_detector::inspect_directory(&real_ydjg.to_string_lossy()).unwrap();
+            assert!(
+                real_insp.candidates.iter().any(|c| c.category == "backend"),
+                "should detect backend in ydjg-service"
+            );
+            assert!(
+                real_insp
+                    .candidates
+                    .iter()
+                    .any(|c| c.category == "frontend" && c.name == "zsjgjgd"),
+                "should detect zsjgjgd frontend in ydjg-service"
+            );
+        }
+    }
 }

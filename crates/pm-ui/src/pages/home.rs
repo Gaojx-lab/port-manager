@@ -742,16 +742,16 @@ pub fn draw_home_page(ctx: &mut DrawCtx<'_>, state: &AppState, area: Rect, scrol
 
     let tiles = [
         (
-            "运行项目",
+            "运行工程",
             format!("{} / {}", state.projects.running_count, state.projects.total),
-            "前往项目启动器".to_owned(),
+            "管理本地工程".to_owned(),
             NavTab::Projects,
             ctx.theme.accent,
         ),
         (
-            "运行脚本",
+            "托管脚本",
             format!("{} / {}", state.scripts.running_count, state.scripts.total),
-            "前往脚本服务".to_owned(),
+            "管理托管脚本".to_owned(),
             NavTab::Scripts,
             ctx.theme.success,
         ),

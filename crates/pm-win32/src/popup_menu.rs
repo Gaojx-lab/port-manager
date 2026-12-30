@@ -20,11 +20,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, IDC_ARROW,
-    IDC_HAND, LoadCursorW, MSG, PostQuitMessage, RegisterClassExW, SW_SHOW, SetCursor,
-    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, WA_INACTIVE,
+    IDC_HAND, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOW,
+    SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, WA_INACTIVE,
     WM_ACTIVATE, WM_CANCELMODE, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::PCWSTR;
 
@@ -174,14 +174,19 @@ pub fn show_popup_menu<H: PopupMenuHandler>(
     }
 
     let mut msg = MSG::default();
-    // SAFETY: nested modal message loop until menu closes.
+    // SAFETY: nested modal message loop until menu closes; never consumes/injects WM_QUIT.
     unsafe {
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-            if (*state_ptr).done.get() {
+        while !(*state_ptr).done.get() {
+            let ret = GetMessageW(&mut msg, None, 0, 0).0;
+            if ret <= 0 {
+                if ret == 0 {
+                    // 真正的外部 WM_QUIT 需原样回传给主消息循环
+                    PostQuitMessage(msg.wParam.0 as i32);
+                }
                 break;
             }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
     }
 
@@ -293,38 +298,68 @@ unsafe extern "system" fn popup_wnd_proc(
                 .ok()
                 .and_then(|h| h.hit_test_command(lx, ly));
             state.selected.set(hit);
-            state.done.set(true);
-            unsafe {
-                PostQuitMessage(0);
-            }
+            close_popup_menu(hwnd, state);
             LRESULT(0)
         }
         WM_KEYDOWN => {
             if wparam.0 as u16 == VK_ESCAPE.0 {
-                state.done.set(true);
-                unsafe {
-                    PostQuitMessage(0);
-                }
+                close_popup_menu(hwnd, state);
             }
             LRESULT(0)
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                state.done.set(true);
-                unsafe {
-                    PostQuitMessage(0);
-                }
+                close_popup_menu(hwnd, state);
             }
             LRESULT(0)
         }
         WM_CANCELMODE | WM_DESTROY => {
-            state.done.set(true);
             let _ = ptr as *const c_void;
-            unsafe {
-                PostQuitMessage(0);
-            }
+            close_popup_menu(hwnd, state);
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn close_popup_menu(hwnd: HWND, state: &MenuState) {
+    state.done.set(true);
+    // 投递无害 WM_NULL 唤醒嵌套 GetMessageW，绝不使用 PostQuitMessage 污染主窗口线程队列
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{PM_NOREMOVE, PeekMessageW, WM_QUIT};
+
+    #[test]
+    fn close_popup_menu_does_not_leak_wm_quit() {
+        struct DummyHandler;
+        impl PopupMenuHandler for DummyHandler {
+            fn on_menu_paint(&mut self, _hwnd: HWND, _hover: Option<(f32, f32)>) {}
+            fn on_menu_resize(&mut self, _hwnd: HWND, _width: u32, _height: u32) {}
+            fn hit_test_command(&self, _lx: f32, _ly: f32) -> Option<usize> {
+                None
+            }
+        }
+
+        let state = MenuState {
+            handler: RefCell::new(Box::new(DummyHandler)),
+            dpi: Cell::new(96),
+            hover: Cell::new(None),
+            tracking_leave: Cell::new(false),
+            selected: Cell::new(None),
+            done: Cell::new(false),
+        };
+        close_popup_menu(HWND::default(), &state);
+        assert!(state.done.get());
+
+        let mut msg = MSG::default();
+        let has_quit =
+            unsafe { PeekMessageW(&mut msg, None, WM_QUIT, WM_QUIT, PM_NOREMOVE).as_bool() };
+        assert!(!has_quit, "closing popup menu must never post WM_QUIT");
     }
 }

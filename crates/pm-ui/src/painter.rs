@@ -87,6 +87,10 @@ pub enum IconGlyph {
     Startup,
     Services,
     Memory,
+    Folder,
+    Repo,
+    Module,
+    MoreHorizontal,
 }
 
 const UI_FONT_CANDIDATES: &[&str] = &[
@@ -967,6 +971,50 @@ impl Painter {
                 self.stroke_rounded_rect(Rect::new(cx - s * 0.85, cy - s * 0.5, s * 1.7, s * 1.0), 2.0, color, w);
                 self.draw_round_line(cx - s * 0.3, cy - s * 0.5, cx - s * 0.3, cy + s * 0.5, color, 1.2);
                 self.draw_round_line(cx + s * 0.3, cy - s * 0.5, cx + s * 0.3, cy + s * 0.5, color, 1.2);
+            }
+            IconGlyph::Folder => {
+                // 极简线性文件夹轮廓
+                let l = cx - s * 0.92;
+                let r = cx + s * 0.92;
+                let t = cy - s * 0.72;
+                let b = cy + s * 0.74;
+                let tab_x = cx - s * 0.12;
+                let neck_y = cy - s * 0.42;
+                self.draw_round_line(l, t + 1.0, l, b - 1.0, color, w);
+                self.draw_round_line(l + 1.0, b, r - 1.0, b, color, w);
+                self.draw_round_line(r, b - 1.0, r, neck_y + 1.0, color, w);
+                self.draw_round_line(r - 1.0, neck_y, tab_x + 1.5, neck_y, color, w);
+                self.draw_round_line(tab_x + 1.5, neck_y, tab_x - 1.0, t, color, w);
+                self.draw_round_line(tab_x - 1.0, t, l + 1.0, t, color, w);
+            }
+            IconGlyph::Repo => {
+                // 极简项目仓卡片图标
+                self.stroke_rounded_rect(
+                    Rect::new(cx - s * 0.85, cy - s * 0.78, s * 1.7, s * 1.56),
+                    2.2,
+                    color,
+                    w,
+                );
+                self.draw_round_line(cx - s * 0.85, cy - s * 0.22, cx + s * 0.85, cy - s * 0.22, color, 1.15);
+                self.fill_circle(cx - s * 0.42, cy - s * 0.50, 1.05, color);
+                self.fill_circle(cx - s * 0.08, cy - s * 0.50, 1.05, color);
+            }
+            IconGlyph::Module => {
+                // 极简 2x2 模块方块图标
+                let g = s * 0.14;
+                let box_s = s * 0.68;
+                for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                    let rx = if dx < 0.0 { cx - g - box_s } else { cx + g };
+                    let ry = if dy < 0.0 { cy - g - box_s } else { cy + g };
+                    self.stroke_rounded_rect(Rect::new(rx, ry, box_s, box_s), 1.3, color, 1.2);
+                }
+            }
+            IconGlyph::MoreHorizontal => {
+                let rad = (s * 0.22).clamp(1.2, 1.7);
+                let dx = s * 0.68;
+                self.fill_circle(cx - dx, cy, rad, color);
+                self.fill_circle(cx, cy, rad, color);
+                self.fill_circle(cx + dx, cy, rad, color);
             }
         }
     }

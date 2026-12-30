@@ -316,7 +316,7 @@ impl ProjectManager {
         let res = inspect_directory(dir_path)?;
         if res.candidates.is_empty() {
             return Err(AppError::validation(
-                "未在该目录识别到受支持的前端或后端项目特征（如 package.json / pom.xml / go.mod / pyproject.toml / *.csproj）",
+                "未在该目录识别到受支持的前端或后端项目特征（如 package.json / pom.xml / Cargo.toml / go.mod / pyproject.toml / *.csproj）",
             ));
         }
         Ok(res)
@@ -1075,9 +1075,22 @@ impl ProjectManager {
         proc_snap: &HashMap<u32, BasicProcEntry>,
         managed_pids: &HashSet<u32>,
     ) -> ProjectRuntimeVO {
-        let deps_ready = if cfg.language.to_ascii_lowercase().contains("node") {
+        let lang_low = cfg.language.to_ascii_lowercase();
+        let deps_ready = if lang_low.contains("node") {
             Path::new(&cfg.work_dir).join("node_modules").is_dir()
                 || Path::new(&cfg.root_dir).join("node_modules").is_dir()
+        } else if cfg.package_manager == "uv" {
+            has_python_venv(Path::new(&cfg.work_dir)) || has_python_venv(Path::new(&cfg.root_dir))
+        } else if lang_low.contains("python") {
+            let cmd_low = cfg.start_command.to_ascii_lowercase();
+            if cmd_low.contains(r".venv\scripts\python.exe")
+                || cmd_low.contains(r"venv\scripts\python.exe")
+            {
+                has_python_venv(Path::new(&cfg.work_dir))
+                    || has_python_venv(Path::new(&cfg.root_dir))
+            } else {
+                true
+            }
         } else {
             true
         };
@@ -1257,10 +1270,22 @@ impl ProjectManager {
         }
 
         if !deps_ready {
-            rt.diagnosis = format!(
-                "检测到缺少 node_modules，请先点击「安装依赖 ({})」",
-                cfg.install_command
-            );
+            rt.diagnosis = if lang_low.contains("node") {
+                format!(
+                    "检测到缺少 node_modules，请先点击「装依赖 ({})」",
+                    cfg.install_command
+                )
+            } else if lang_low.contains("python") {
+                format!(
+                    "检测到缺少 Python 虚拟环境 (.venv)，请先点击「装依赖 ({})」",
+                    cfg.install_command
+                )
+            } else {
+                format!(
+                    "检测到项目依赖尚未就绪，请先点击「装依赖 ({})」",
+                    cfg.install_command
+                )
+            };
             return rt;
         }
 
@@ -1475,7 +1500,69 @@ fn resolve_available_commands(cfg: &ProjectConfigItem, tc: &ToolchainSummaryVO) 
             add(format!("java -jar \"{rel}\""));
         }
     }
+
+    if cfg.package_manager == "cargo" || cfg.language.eq_ignore_ascii_case("rust") {
+        let base = cfg.start_command.trim();
+        if base == "cargo run" {
+            add("cargo run --release".to_owned());
+        } else if let Some(rest) = base.strip_prefix("cargo run --release ") {
+            add(format!("cargo run {rest}"));
+        } else if base == "cargo run --release" {
+            add("cargo run".to_owned());
+        } else if let Some(rest) = base.strip_prefix("cargo run ") {
+            add(format!("cargo run --release {rest}"));
+        }
+    }
+
+    if cfg.language.eq_ignore_ascii_case("python") {
+        let base = cfg.start_command.trim();
+        if base.contains("uvicorn") {
+            if base.contains("--reload") {
+                add(base.replace(" --reload", "").trim().to_owned());
+            } else {
+                add(format!("{base} --reload"));
+            }
+        }
+        if let Some(rest) = base.strip_prefix("uv run python ") {
+            for venv_rel in [r".venv\Scripts\python.exe", r"venv\Scripts\python.exe"] {
+                let vp = Path::new(&cfg.work_dir).join(venv_rel);
+                if vp.is_file() {
+                    add(format!("\"{}\" {rest}", vp.display()));
+                    break;
+                }
+            }
+        }
+    }
     out
+}
+
+fn has_python_venv(dir: &Path) -> bool {
+    [
+        r".venv\Scripts\python.exe",
+        r"venv\Scripts\python.exe",
+        r"env\Scripts\python.exe",
+    ]
+    .iter()
+    .any(|rel| dir.join(rel).is_file())
+}
+
+fn extract_cargo_target_exe_stem(cfg: &ProjectConfigItem) -> Option<String> {
+    let parts: Vec<&str> = cfg.start_command.split_whitespace().collect();
+    for w in parts.windows(2) {
+        if w[0] == "--bin" && !w[1].is_empty() {
+            return Some(w[1].trim_matches('"').to_ascii_lowercase());
+        }
+    }
+    for w in parts.windows(2) {
+        if (w[0] == "-p" || w[0] == "--package") && !w[1].is_empty() {
+            return Some(w[1].trim_matches('"').to_ascii_lowercase());
+        }
+    }
+    let trimmed = cfg.name.trim();
+    if !trimmed.is_empty() && !trimmed.contains(' ') {
+        return Some(trimmed.to_ascii_lowercase());
+    }
+    None
 }
 
 fn match_external_project_pids(
@@ -1485,16 +1572,25 @@ fn match_external_project_pids(
     self_pid: u32,
     managed_pids: &HashSet<u32>,
 ) -> Vec<u32> {
-    let mod_dir = if cfg.sub_module.is_empty() {
-        clean_path_str(Path::new(&cfg.work_dir))
+    let wd_path = Path::new(&cfg.work_dir);
+    let has_real_sub_dir = !cfg.sub_module.is_empty() && wd_path.join(&cfg.sub_module).is_dir();
+    let mod_dir = if has_real_sub_dir {
+        clean_path_str(&wd_path.join(&cfg.sub_module))
     } else {
-        clean_path_str(&Path::new(&cfg.work_dir).join(&cfg.sub_module))
+        clean_path_str(wd_path)
     };
     let mod_low = mod_dir.to_ascii_lowercase();
     let mod_slash = mod_low.replace('\\', "/");
-    let wd_low = clean_path_str(Path::new(&cfg.work_dir)).to_ascii_lowercase();
+    let wd_low = clean_path_str(wd_path).to_ascii_lowercase();
     let wd_slash = wd_low.replace('\\', "/");
     let port_set: HashSet<u16> = expected_ports.iter().copied().collect();
+    let is_cargo = cfg.package_manager == "cargo" || cfg.language.eq_ignore_ascii_case("rust");
+    let is_python = cfg.language.eq_ignore_ascii_case("python");
+    let cargo_bin_exe = if is_cargo {
+        extract_cargo_target_exe_stem(cfg).map(|stem| format!(r"\{stem}.exe"))
+    } else {
+        None
+    };
 
     let mut matched = HashSet::new();
     for b in all_bindings {
@@ -1512,18 +1608,50 @@ fn match_external_project_pids(
         }
         let p_cmd = p.cmdline.to_ascii_lowercase();
         let p_exe = p.exe.to_ascii_lowercase();
-        if mod_low.len() > 4
-            && (p_cmd.contains(&mod_low) || p_cmd.contains(&mod_slash) || p_exe.contains(&mod_low))
-        {
-            matched.insert(pid);
+
+        if is_cargo && wd_low.len() > 4 {
+            let in_cargo_target = p_exe.contains(&format!(r"{wd_low}\target\"));
+            if in_cargo_target {
+                let exe_matches = cargo_bin_exe
+                    .as_deref()
+                    .is_some_and(|suffix| p_exe.ends_with(suffix));
+                if cfg.sub_module.is_empty() || exe_matches || port_set.contains(&b.local_port) {
+                    matched.insert(pid);
+                    continue;
+                }
+            }
+        }
+
+        if cfg.sub_module == "python" && is_python && wd_low.len() > 4 {
+            let is_py_proc = p_exe.ends_with(r"\python.exe")
+                || p_exe.ends_with(r"\pythonw.exe")
+                || p_exe.ends_with(r"\uvicorn.exe");
+            if is_py_proc
+                && (p_cmd.contains(&wd_low) || p_cmd.contains(&wd_slash) || p_exe.contains(&wd_low))
+            {
+                matched.insert(pid);
+            }
             continue;
         }
-        if port_set.contains(&b.local_port)
-            && cfg.sub_module.is_empty()
-            && wd_low.len() > 4
-            && (p_cmd.contains(&wd_low) || p_cmd.contains(&wd_slash) || p_exe.contains(&wd_low))
-        {
-            matched.insert(pid);
+
+        if has_real_sub_dir || cfg.sub_module.is_empty() {
+            if mod_low.len() > 4
+                && (p_cmd.contains(&mod_low)
+                    || p_cmd.contains(&mod_slash)
+                    || p_exe.contains(&mod_low))
+            {
+                matched.insert(pid);
+                continue;
+            }
+            if port_set.contains(&b.local_port)
+                && cfg.sub_module.is_empty()
+                && wd_low.len() > 4
+                && (p_cmd.contains(&wd_low)
+                    || p_cmd.contains(&wd_slash)
+                    || p_exe.contains(&wd_low))
+            {
+                matched.insert(pid);
+            }
         }
     }
     matched.into_iter().collect()

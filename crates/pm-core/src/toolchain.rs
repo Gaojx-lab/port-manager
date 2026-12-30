@@ -34,7 +34,7 @@ pub fn detect_toolchains() -> ToolchainSummaryVO {
     refresh_toolchains()
 }
 
-/// 强制重新扫描本机 JDK / Maven / Gradle / Node / Go / Python / .NET 工具链
+/// 强制重新扫描本机 JDK / Maven / Gradle / Node / Go / Rust / Python / .NET 工具链
 pub fn refresh_toolchains() -> ToolchainSummaryVO {
     let tc = scan_machine_toolchains();
     if let Ok(mut guard) = tc_cache().write() {
@@ -76,7 +76,9 @@ fn scan_machine_toolchains() -> ToolchainSummaryVO {
     // 2. 单次遍历 PATH 构建 O(1) 可执行文件索引
     let path_idx = build_path_executable_index();
     let appdata = std::env::var("APPDATA").unwrap_or_default();
+    let localappdata = std::env::var("LOCALAPPDATA").unwrap_or_default();
     let userprofile = std::env::var("USERPROFILE").unwrap_or_default();
+    let cargo_home = std::env::var("CARGO_HOME").unwrap_or_default();
     let maven_home = std::env::var("MAVEN_HOME").unwrap_or_default();
     let gradle_home = std::env::var("GRADLE_HOME").unwrap_or_default();
 
@@ -165,19 +167,174 @@ fn scan_machine_toolchains() -> ToolchainSummaryVO {
             r"C:\Program Files\Go\bin\go.exe".to_owned(),
         ],
     );
-    tc.python_bin = find_tool_indexed(
+    let mut python_fallbacks = Vec::with_capacity(24);
+    for ver in ["Python313", "Python312", "Python311", "Python310", "Python39"] {
+        python_fallbacks.push(format!(r"D:\Program Files\Python\{ver}\python.exe"));
+        python_fallbacks.push(format!(r"C:\Program Files\Python\{ver}\python.exe"));
+        python_fallbacks.push(format!(r"C:\{ver}\python.exe"));
+        if !localappdata.is_empty() {
+            python_fallbacks.push(
+                Path::new(&localappdata)
+                    .join("Programs")
+                    .join("Python")
+                    .join(ver)
+                    .join("python.exe")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    if !userprofile.is_empty() {
+        for conda_dir in ["miniconda3", "anaconda3"] {
+            python_fallbacks.push(
+                Path::new(&userprofile)
+                    .join(conda_dir)
+                    .join("python.exe")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    for extra in [
+        r"D:\miniconda3\python.exe",
+        r"D:\anaconda3\python.exe",
+        r"C:\ProgramData\miniconda3\python.exe",
+        r"C:\ProgramData\anaconda3\python.exe",
+    ] {
+        python_fallbacks.push(extra.to_owned());
+    }
+    tc.python_bin = find_tool_indexed(&path_idx, &["python.exe", "python3.exe"], &python_fallbacks);
+
+    let mut uv_fallbacks = Vec::new();
+    if !tc.python_bin.is_empty()
+        && let Some(py_dir) = Path::new(&tc.python_bin).parent()
+    {
+        uv_fallbacks.push(
+            py_dir
+                .join("Scripts")
+                .join("uv.exe")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    if !cargo_home.is_empty() {
+        uv_fallbacks.push(
+            Path::new(&cargo_home)
+                .join("bin")
+                .join("uv.exe")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    if !userprofile.is_empty() {
+        uv_fallbacks.push(
+            Path::new(&userprofile)
+                .join(".local")
+                .join("bin")
+                .join("uv.exe")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        uv_fallbacks.push(
+            Path::new(&userprofile)
+                .join(".cargo")
+                .join("bin")
+                .join("uv.exe")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    uv_fallbacks.push(r"D:\Program Files\Python\Python312\Scripts\uv.exe".to_owned());
+    tc.uv_bin = find_tool_indexed(&path_idx, &["uv.exe"], &uv_fallbacks);
+
+    let mut poetry_fallbacks = Vec::new();
+    if !appdata.is_empty() {
+        poetry_fallbacks.push(
+            Path::new(&appdata)
+                .join("Python")
+                .join("Scripts")
+                .join("poetry.exe")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        poetry_fallbacks.push(
+            Path::new(&appdata)
+                .join("pypoetry")
+                .join("venv")
+                .join("Scripts")
+                .join("poetry.exe")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    if !tc.python_bin.is_empty()
+        && let Some(py_dir) = Path::new(&tc.python_bin).parent()
+    {
+        poetry_fallbacks.push(
+            py_dir
+                .join("Scripts")
+                .join("poetry.exe")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    if !userprofile.is_empty() {
+        poetry_fallbacks.push(
+            Path::new(&userprofile)
+                .join(".local")
+                .join("bin")
+                .join("poetry.exe")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    tc.poetry_bin = find_tool_indexed(
         &path_idx,
-        &["python.exe"],
-        &[
-            r"D:\Program Files\Python\Python312\python.exe".to_owned(),
-            r"C:\Python312\python.exe".to_owned(),
-        ],
+        &["poetry.exe", "poetry.cmd", "poetry.bat"],
+        &poetry_fallbacks,
     );
-    tc.uv_bin = find_tool_indexed(
-        &path_idx,
-        &["uv.exe"],
-        &[r"D:\Program Files\Python\Python312\Scripts\uv.exe".to_owned()],
-    );
+
+    let mut cargo_fallbacks = Vec::new();
+    let mut rustc_fallbacks = Vec::new();
+    if !cargo_home.is_empty() {
+        cargo_fallbacks.push(
+            Path::new(&cargo_home)
+                .join("bin")
+                .join("cargo.exe")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        rustc_fallbacks.push(
+            Path::new(&cargo_home)
+                .join("bin")
+                .join("rustc.exe")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    if !userprofile.is_empty() {
+        cargo_fallbacks.push(
+            Path::new(&userprofile)
+                .join(".cargo")
+                .join("bin")
+                .join("cargo.exe")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        rustc_fallbacks.push(
+            Path::new(&userprofile)
+                .join(".cargo")
+                .join("bin")
+                .join("rustc.exe")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    cargo_fallbacks.push(r"D:\Rust\cargo\bin\cargo.exe".to_owned());
+    rustc_fallbacks.push(r"D:\Rust\cargo\bin\rustc.exe".to_owned());
+    tc.cargo_bin = find_tool_indexed(&path_idx, &["cargo.exe"], &cargo_fallbacks);
+    tc.rustc_bin = find_tool_indexed(&path_idx, &["rustc.exe"], &rustc_fallbacks);
+
     tc.dotnet_bin = find_tool_indexed(
         &path_idx,
         &["dotnet.exe"],
@@ -185,6 +342,18 @@ fn scan_machine_toolchains() -> ToolchainSummaryVO {
     );
 
     tc
+}
+
+/// 识别 Windows Microsoft Store 的空壳 Python 别名（避免拉起应用商店弹窗）
+pub fn is_windows_store_python_alias(path: &str) -> bool {
+    let low = path.replace('/', "\\").to_ascii_lowercase();
+    if !low.contains(r"\microsoft\windowsapps\") {
+        return false;
+    }
+    let file = low.rsplit('\\').next().unwrap_or("");
+    file == "python.exe"
+        || file == "python3.exe"
+        || (file.starts_with("python3.") && file.ends_with(".exe"))
 }
 
 fn build_path_executable_index() -> HashMap<String, String> {
@@ -210,8 +379,11 @@ fn build_path_executable_index() -> HashMap<String, String> {
                 if name_low.ends_with(".ps1") {
                     continue;
                 }
-                idx.entry(name_low)
-                    .or_insert_with(|| e.path().to_string_lossy().into_owned());
+                let full_path = e.path().to_string_lossy().into_owned();
+                if is_windows_store_python_alias(&full_path) {
+                    continue;
+                }
+                idx.entry(name_low).or_insert(full_path);
             }
         }
     }
@@ -306,23 +478,28 @@ pub fn build_process_env(
     }
 
     let mut prepend_paths = Vec::new();
+    let mut seen_prepend = HashSet::new();
     if !jdk_home.trim().is_empty() {
         let clean_jdk = clean_path_str(Path::new(jdk_home.trim()));
         env_map.insert("JAVA_HOME".to_owned(), clean_jdk.clone());
         orig_keys.insert("JAVA_HOME".to_owned(), "JAVA_HOME".to_owned());
-        prepend_paths.push(
-            Path::new(&clean_jdk)
-                .join("bin")
-                .to_string_lossy()
-                .into_owned(),
-        );
+        let jdk_bin = Path::new(&clean_jdk)
+            .join("bin")
+            .to_string_lossy()
+            .into_owned();
+        if seen_prepend.insert(jdk_bin.to_ascii_lowercase()) {
+            prepend_paths.push(jdk_bin);
+        }
     }
 
     let mut add_bin_dir = |bin_file: &str| {
         if !bin_file.is_empty()
             && let Some(parent) = Path::new(bin_file).parent()
         {
-            prepend_paths.push(parent.to_string_lossy().into_owned());
+            let dir = parent.to_string_lossy().into_owned();
+            if seen_prepend.insert(dir.to_ascii_lowercase()) {
+                prepend_paths.push(dir);
+            }
         }
     };
 
@@ -334,8 +511,11 @@ pub fn build_process_env(
     add_bin_dir(&tc.maven_bin);
     add_bin_dir(&tc.gradle_bin);
     add_bin_dir(&tc.go_bin);
+    add_bin_dir(&tc.cargo_bin);
+    add_bin_dir(&tc.rustc_bin);
     add_bin_dir(&tc.python_bin);
     add_bin_dir(&tc.uv_bin);
+    add_bin_dir(&tc.poetry_bin);
     add_bin_dir(&tc.dotnet_bin);
 
     let cur_path = env_map.get("PATH").cloned().unwrap_or_default();
@@ -351,6 +531,10 @@ pub fn build_process_env(
 
     env_map.insert("PYTHONIOENCODING".to_owned(), "utf-8".to_owned());
     orig_keys.insert("PYTHONIOENCODING".to_owned(), "PYTHONIOENCODING".to_owned());
+    if !env_map.contains_key("PYTHONUNBUFFERED") {
+        env_map.insert("PYTHONUNBUFFERED".to_owned(), "1".to_owned());
+        orig_keys.insert("PYTHONUNBUFFERED".to_owned(), "PYTHONUNBUFFERED".to_owned());
+    }
 
     // 无 TTY 环境下防止 pnpm 8~11 触发 ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY
     for (k, v) in [

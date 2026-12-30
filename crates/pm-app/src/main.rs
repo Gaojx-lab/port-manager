@@ -159,7 +159,50 @@ fn run_self_test(report_out: Option<&str>) -> i32 {
     if all_ok { 0 } else { 1 }
 }
 
+fn append_crash_log(tag: &str, detail: &str) {
+    use std::io::Write;
+
+    let logs_dir = pm_core::config::default_data_dir().join("logs");
+    let _ = std::fs::create_dir_all(&logs_dir);
+    let path = logs_dir.join("crash.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        let thread = std::thread::current();
+        let tname = thread.name().unwrap_or("unnamed");
+        let _ = writeln!(
+            f,
+            "[{ts}] [v{APP_VERSION}] [pid={}] [thread={tname}] [{tag}] {detail}",
+            std::process::id()
+        );
+    }
+}
+
+fn install_panic_log_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_owned());
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_owned()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<non-string panic payload>".to_owned()
+        };
+        append_crash_log("PANIC", &format!("{loc} | {msg}"));
+        prev(info);
+    }));
+}
+
 fn main() {
+    install_panic_log_hook();
+
     let args: Vec<String> = std::env::args().collect();
     let mut self_test = false;
     let mut self_test_out: Option<String> = None;
@@ -213,7 +256,10 @@ fn main() {
 
     let handler = match AppHandler::new(hub, rx) {
         Ok(h) => h,
-        Err(_) => std::process::exit(1),
+        Err(e) => {
+            append_crash_log("INIT_ERR", &e);
+            std::process::exit(1);
+        }
     };
 
     let priv_label = if is_running_as_admin() {
@@ -231,7 +277,8 @@ fn main() {
         start_minimized,
     };
 
-    if run_window(cfg, handler).is_err() {
+    if let Err(e) = run_window(cfg, handler) {
+        append_crash_log("WINDOW_ERR", &e);
         std::process::exit(1);
     }
 }

@@ -371,6 +371,9 @@ pub struct ToolchainSummaryVO {
     pub go_bin: String,
     pub python_bin: String,
     pub uv_bin: String,
+    pub poetry_bin: String,
+    pub cargo_bin: String,
+    pub rustc_bin: String,
     pub dotnet_bin: String,
 }
 

@@ -27,6 +27,8 @@ pub enum WorkerEvent {
         scripts: ScriptListResponseVO,
         telemetry: SystemTelemetryVO,
     },
+    ProjectsLoaded(ProjectListResponseVO),
+    ScriptsLoaded(ScriptListResponseVO),
     TelemetryTick(SystemTelemetryVO),
     PortDetailLoaded(PortDetailVO),
     PortProbeLoaded(PortProbeResultVO),
@@ -69,6 +71,8 @@ pub struct BackendHub {
     tx: mpsc::Sender<WorkerEvent>,
     hwnd_raw: Arc<AtomicUsize>,
     refresh_in_flight: Arc<AtomicBool>,
+    refresh_pending: Arc<AtomicBool>,
+    refresh_listen_only: Arc<AtomicBool>,
 }
 
 impl BackendHub {
@@ -87,6 +91,8 @@ impl BackendHub {
             tx,
             hwnd_raw: Arc::new(AtomicUsize::new(0)),
             refresh_in_flight: Arc::new(AtomicBool::new(false)),
+            refresh_pending: Arc::new(AtomicBool::new(false)),
+            refresh_listen_only: Arc::new(AtomicBool::new(true)),
         });
         (hub, rx)
     }
@@ -111,15 +117,32 @@ impl BackendHub {
         });
     }
 
+    fn emit_projects_snapshot(&self) {
+        if let Ok(projects) = self.proj_mgr.list_projects() {
+            self.emit(WorkerEvent::ProjectsLoaded(projects));
+        }
+    }
+
+    fn emit_scripts_snapshot(&self) {
+        if let Ok(scripts) = self.bat_mgr.list_scripts() {
+            self.emit(WorkerEvent::ScriptsLoaded(scripts));
+        }
+    }
+
     pub fn spawn_full_refresh(self: &Arc<Self>, listen_only: bool) {
+        self.refresh_listen_only
+            .store(listen_only, Ordering::Release);
+        self.refresh_pending.store(true, Ordering::Release);
         if self.refresh_in_flight.swap(true, Ordering::AcqRel) {
             return;
         }
         let hub = Arc::clone(self);
-        std::thread::spawn(move || {
+        std::thread::spawn(move || loop {
+            hub.refresh_pending.store(false, Ordering::Release);
+            let cur_listen = hub.refresh_listen_only.load(Ordering::Acquire);
             let ports = hub
                 .port_svc
-                .list_port_bindings(None, "", PROTOCOL_ALL, "ALL", listen_only)
+                .list_port_bindings(None, "", PROTOCOL_ALL, "ALL", cur_listen)
                 .unwrap_or_default();
             let telemetry = ports
                 .telemetry
@@ -127,13 +150,21 @@ impl BackendHub {
                 .unwrap_or_else(|| hub.port_svc.get_system_telemetry());
             let projects = hub.proj_mgr.list_projects().unwrap_or_default();
             let scripts = hub.bat_mgr.list_scripts().unwrap_or_default();
-            hub.refresh_in_flight.store(false, Ordering::Release);
             hub.emit(WorkerEvent::FullSnapshot {
                 ports,
                 projects,
                 scripts,
                 telemetry,
             });
+
+            if !hub.refresh_pending.load(Ordering::Acquire) {
+                hub.refresh_in_flight.store(false, Ordering::Release);
+                if !hub.refresh_pending.load(Ordering::Acquire)
+                    || hub.refresh_in_flight.swap(true, Ordering::AcqRel)
+                {
+                    break;
+                }
+            }
         });
     }
 
@@ -329,6 +360,7 @@ impl BackendHub {
                 }
             }
             if ok > 0 {
+                hub.emit_projects_snapshot();
                 hub.toast(format!("已保存/导入 {ok} 个项目配置"), false, true);
             } else if let Some(err) = last_err {
                 hub.toast(err, true, false);
@@ -371,20 +403,29 @@ impl BackendHub {
                 Err(e) => hub.toast(e.message, true, false),
             },
             ProjectOp::ToggleFav(id) => match hub.proj_mgr.toggle_favorite(&id) {
-                Ok(v) => hub.toast(
-                    if v.favorite {
-                        format!("已加入星标联调组合：{}", v.name)
-                    } else {
-                        "已取消星标".to_owned()
-                    },
-                    false,
-                    true,
-                ),
+                Ok(v) => {
+                    hub.emit_projects_snapshot();
+                    hub.toast(
+                        if v.favorite {
+                            format!("已加入星标联调组合：{}", v.name)
+                        } else {
+                            "已取消星标".to_owned()
+                        },
+                        false,
+                        true,
+                    );
+                }
                 Err(e) => hub.toast(e.message, true, false),
             },
             ProjectOp::Delete(id) => match hub.proj_mgr.delete_project(&id) {
-                Ok(()) => hub.toast("已从启动器移除该项目", false, true),
-                Err(e) => hub.toast(e.message, true, false),
+                Ok(()) => {
+                    hub.emit_projects_snapshot();
+                    hub.toast("已从启动器移除该项目", false, true);
+                }
+                Err(e) => {
+                    hub.emit_projects_snapshot();
+                    hub.toast(e.message, true, false);
+                }
             },
             ProjectOp::StartFavs => match hub.proj_mgr.start_favorite_projects(true) {
                 Ok(n) => hub.toast(format!("已批量启动星标组合 ({n} 项)"), false, true),
@@ -419,10 +460,12 @@ impl BackendHub {
             }
             ProjectOp::DeleteGroup(root) => {
                 let n = hub.proj_mgr.delete_project_group(&root);
+                hub.emit_projects_snapshot();
                 hub.toast(format!("已移除项目组及下属 {n} 项服务"), false, true);
             }
             ProjectOp::RefreshToolchains => {
                 let _ = refresh_toolchains();
+                hub.emit_projects_snapshot();
                 hub.toast("已重新扫描本机多语言工具链环境", false, true);
             }
         });
@@ -442,6 +485,7 @@ impl BackendHub {
                 }
             }
             if ok > 0 {
+                hub.emit_scripts_snapshot();
                 hub.toast(format!("已保存 {ok} 个 BAT 脚本配置"), false, true);
             } else if let Some(err) = last_err {
                 hub.toast(err, true, false);
@@ -475,24 +519,36 @@ impl BackendHub {
                 Err(e) => hub.toast(e.message, true, false),
             },
             ScriptOp::ToggleAutoStart(id) => match hub.bat_mgr.toggle_auto_start(&id) {
-                Ok(v) => hub.toast(
-                    if v.auto_start {
-                        format!("已开启自启动模式：{}", v.name)
-                    } else {
-                        format!("已关闭自启动模式：{}", v.name)
-                    },
-                    false,
-                    true,
-                ),
+                Ok(v) => {
+                    hub.emit_scripts_snapshot();
+                    hub.toast(
+                        if v.auto_start {
+                            format!("已开启自启动模式：{}", v.name)
+                        } else {
+                            format!("已关闭自启动模式：{}", v.name)
+                        },
+                        false,
+                        true,
+                    );
+                }
                 Err(e) => hub.toast(e.message, true, false),
             },
             ScriptOp::MoveOrder(id, dir) => match hub.bat_mgr.move_script_order(&id, dir) {
-                Ok(_) => hub.toast("已调整脚本编排顺序", false, true),
+                Ok(_) => {
+                    hub.emit_scripts_snapshot();
+                    hub.toast("已调整脚本编排顺序", false, true);
+                }
                 Err(e) => hub.toast(e.message, true, false),
             },
             ScriptOp::Delete(id) => match hub.bat_mgr.delete_script(&id) {
-                Ok(()) => hub.toast("已移除该脚本配置", false, true),
-                Err(e) => hub.toast(e.message, true, false),
+                Ok(()) => {
+                    hub.emit_scripts_snapshot();
+                    hub.toast("已移除该脚本配置", false, true);
+                }
+                Err(e) => {
+                    hub.emit_scripts_snapshot();
+                    hub.toast(e.message, true, false);
+                }
             },
             ScriptOp::StartAll => match hub.bat_mgr.start_all_scripts(true) {
                 Ok(n) => hub.toast(format!("已按编排顺序启动 {n} 个脚本"), false, true),

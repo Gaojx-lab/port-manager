@@ -21,8 +21,22 @@ fn re_vite_port() -> &'static Regex {
 fn re_env_port() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        Regex::new(r"(?m)^\s*(?:PORT|VITE_PORT|VUE_APP_PORT|SERVER_PORT)\s*=\s*(\d{2,5})\s*$")
-            .unwrap()
+        Regex::new(
+            r"(?m)^\s*(?:PORT|VITE_PORT|VUE_APP_PORT|SERVER_PORT|APP_PORT|UVICORN_PORT|FLASK_RUN_PORT|STREAMLIT_SERVER_PORT)\s*=\s*(\d{2,5})\s*$",
+        )
+        .unwrap()
+    })
+}
+fn re_addr_port() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(r#"(?:127\.0\.0\.1|0\.0\.0\.0|localhost|\[::1?\]):(\d{2,5})\b"#).unwrap()
+    })
+}
+fn re_kw_port() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(r"(?i)(?:--port\s+|(?:\bserver_port|\bport)\s*[=:]\s*)(\d{2,5})\b").unwrap()
     })
 }
 fn re_script_port() -> &'static Regex {
@@ -102,10 +116,23 @@ fn scan_dir_candidates(
     if dir.join("go.mod").is_file() {
         out.extend(detect_go_project(dir));
     }
-    if out.is_empty()
-        && let Some(cand) = detect_python_project(dir)
-    {
-        out.push(cand);
+    if dir.join("Cargo.toml").is_file() {
+        for mut rc in detect_rust_project(dir) {
+            if rc.sub_module.is_empty() && contains_work_dir(&out, &rc.work_dir, "") {
+                rc.sub_module = "rust".to_owned();
+            }
+            if !contains_work_dir(&out, &rc.work_dir, &rc.sub_module) {
+                out.push(rc);
+            }
+        }
+    }
+    if let Some(mut cand) = detect_python_project(dir, tc, !out.is_empty()) {
+        if cand.sub_module.is_empty() && contains_work_dir(&out, &cand.work_dir, "") {
+            cand.sub_module = "python".to_owned();
+        }
+        if !contains_work_dir(&out, &cand.work_dir, &cand.sub_module) {
+            out.push(cand);
+        }
     }
     if out.is_empty()
         && let Some(cand) = detect_dotnet_project(dir)
@@ -113,6 +140,7 @@ fn scan_dir_candidates(
         out.push(cand);
     }
 
+    let has_root_project = !out.is_empty();
     if allow_sub_scan && let Ok(entries) = fs::read_dir(dir) {
         for e in entries.flatten() {
             let sub_dir = e.path();
@@ -124,7 +152,20 @@ fn scan_dir_candidates(
             if low.starts_with('.')
                 || matches!(
                     low.as_str(),
-                    "node_modules" | "target" | "dist" | "vendor" | "packages" | "docs" | "ci"
+                    "node_modules"
+                        | "target"
+                        | "dist"
+                        | "vendor"
+                        | "packages"
+                        | "docs"
+                        | "doc"
+                        | "ci"
+                        | "logs"
+                        | "plans"
+                        | "build"
+                        | "out"
+                        | "tmp"
+                        | "temp"
                 )
             {
                 continue;
@@ -168,7 +209,7 @@ fn scan_dir_candidates(
                     | "service"
                     | "api"
             );
-            if !out.is_empty() && !typical_fs {
+            if has_root_project && !typical_fs {
                 continue;
             }
             for sc in scan_dir_candidates(&sub_dir, tc, false) {
@@ -615,6 +656,19 @@ fn infer_frontend_ports(dir: &Path, dev_script: &str, is_vite: bool, is_next: bo
             return vec![p];
         }
     }
+    if let Some(p) = infer_dotenv_port(dir) {
+        return vec![p];
+    }
+    if is_vite {
+        return vec![5173];
+    }
+    if is_next {
+        return vec![3000];
+    }
+    Vec::new()
+}
+
+fn infer_dotenv_port(dir: &Path) -> Option<u16> {
     for ef in [
         ".env.development.local",
         ".env.development",
@@ -626,16 +680,10 @@ fn infer_frontend_ports(dir: &Path, dev_script: &str, is_vite: bool, is_next: bo
             && let Ok(p) = caps[1].parse::<u16>()
             && p > 0
         {
-            return vec![p];
+            return Some(p);
         }
     }
-    if is_vite {
-        return vec![5173];
-    }
-    if is_next {
-        return vec![3000];
-    }
-    Vec::new()
+    None
 }
 
 // ==================== 2. Java Maven / Gradle 识别 ====================
@@ -1017,7 +1065,7 @@ fn detect_gradle_project(dir: &Path, tc: &ToolchainSummaryVO) -> DetectedCandida
     }
 }
 
-// ==================== 3. Go / Python / .NET 识别 ====================
+// ==================== 3. Go / Rust / Python / .NET 识别 ====================
 
 fn detect_go_project(dir: &Path) -> Vec<DetectedCandidateVO> {
     let mut out = Vec::new();
@@ -1078,93 +1126,901 @@ fn detect_go_project(dir: &Path) -> Vec<DetectedCandidateVO> {
     out
 }
 
-fn detect_python_project(dir: &Path) -> Option<DetectedCandidateVO> {
-    let has_meta = ["pyproject.toml", "requirements.txt", "manage.py", "run.py", "main.py", "app.py"]
-        .iter()
-        .any(|f| dir.join(f).is_file());
-    if !has_meta {
+// -------------------- 轻量 TOML 解析辅助（供 Cargo.toml / pyproject.toml 复用） --------------------
+
+#[derive(Debug, Default)]
+struct SimpleTomlDoc {
+    sections: BTreeMap<String, BTreeMap<String, String>>,
+    arrays_of_tables: BTreeMap<String, Vec<BTreeMap<String, String>>>,
+}
+
+impl SimpleTomlDoc {
+    fn get_str(&self, section: &str, key: &str) -> Option<String> {
+        let raw = self.sections.get(section)?.get(key)?;
+        let v = unquote_toml_str(raw);
+        if v.is_empty() { None } else { Some(v) }
+    }
+
+    fn get_bool(&self, section: &str, key: &str) -> Option<bool> {
+        match self.sections.get(section)?.get(key)?.trim() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        }
+    }
+
+    fn get_string_array(&self, section: &str, key: &str) -> Vec<String> {
+        self.sections
+            .get(section)
+            .and_then(|s| s.get(key))
+            .map(|raw| parse_toml_string_array(raw))
+            .unwrap_or_default()
+    }
+
+    fn has_section_prefix(&self, prefix: &str) -> bool {
+        self.sections
+            .keys()
+            .any(|k| k == prefix || k.starts_with(&format!("{prefix}.")))
+    }
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return &line[..idx],
+                _ => {}
+            }
+        }
+    }
+    line
+}
+
+fn bracket_balance_delta(s: &str) -> i32 {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut delta = 0i32;
+    for ch in s.chars() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '[' | '{' => delta += 1,
+                ']' | '}' => delta -= 1,
+                _ => {}
+            }
+        }
+    }
+    delta
+}
+
+fn parse_simple_toml(raw: &str) -> SimpleTomlDoc {
+    let mut doc = SimpleTomlDoc::default();
+    let mut cur_sec = String::new();
+    let mut cur_array_table: Option<String> = None;
+    let mut pending_key: Option<String> = None;
+    let mut pending_val = String::new();
+    let mut pending_depth = 0i32;
+
+    let store_kv = |doc: &mut SimpleTomlDoc,
+                        cur_sec: &str,
+                        cur_array_table: &Option<String>,
+                        k: String,
+                        v: String| {
+        if let Some(arr_name) = cur_array_table {
+            if let Some(last) = doc.arrays_of_tables.get_mut(arr_name).and_then(|list| list.last_mut()) {
+                last.insert(k, v);
+            }
+        } else {
+            doc.sections
+                .entry(cur_sec.to_owned())
+                .or_default()
+                .insert(k, v);
+        }
+    };
+
+    for raw_line in raw.lines() {
+        let cleaned = strip_toml_comment(raw_line).trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        if let Some(pk) = pending_key.take() {
+            pending_val.push(' ');
+            pending_val.push_str(cleaned);
+            pending_depth += bracket_balance_delta(cleaned);
+            if pending_depth <= 0 {
+                store_kv(&mut doc, &cur_sec, &cur_array_table, pk, pending_val.trim().to_owned());
+                pending_val.clear();
+                pending_depth = 0;
+            } else {
+                pending_key = Some(pk);
+            }
+            continue;
+        }
+
+        if cleaned.starts_with("[[") && cleaned.ends_with("]]") && cleaned.len() > 4 {
+            let name = cleaned[2..cleaned.len() - 2].trim().to_owned();
+            doc.arrays_of_tables.entry(name.clone()).or_default().push(BTreeMap::new());
+            cur_array_table = Some(name);
+            continue;
+        }
+        if cleaned.starts_with('[') && cleaned.ends_with(']') && cleaned.len() > 2 {
+            cur_sec = cleaned[1..cleaned.len() - 1].trim().to_owned();
+            cur_array_table = None;
+            doc.sections.entry(cur_sec.clone()).or_default();
+            continue;
+        }
+
+        if let Some(eq) = cleaned.find('=') {
+            let k = unquote_toml_str(cleaned[..eq].trim());
+            let v = cleaned[eq + 1..].trim();
+            if k.is_empty() {
+                continue;
+            }
+            let depth = bracket_balance_delta(v);
+            if depth > 0 {
+                pending_key = Some(k);
+                pending_val = v.to_owned();
+                pending_depth = depth;
+            } else {
+                store_kv(&mut doc, &cur_sec, &cur_array_table, k, v.to_owned());
+            }
+        }
+    }
+
+    if let Some(pk) = pending_key {
+        store_kv(&mut doc, &cur_sec, &cur_array_table, pk, pending_val.trim().to_owned());
+    }
+    doc
+}
+
+fn unquote_toml_str(raw: &str) -> String {
+    let t = raw.trim();
+    if t.len() >= 2 && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\''))) {
+        t[1..t.len() - 1].to_owned()
+    } else {
+        t.to_owned()
+    }
+}
+
+fn parse_toml_string_array(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            let mut item = String::new();
+            let mut escaped = false;
+            for c in chars.by_ref() {
+                if quote == '"' && escaped {
+                    item.push(c);
+                    escaped = false;
+                } else if quote == '"' && c == '\\' {
+                    escaped = true;
+                } else if c == quote {
+                    break;
+                } else {
+                    item.push(c);
+                }
+            }
+            if !item.is_empty() {
+                out.push(item);
+            }
+        }
+    }
+    out
+}
+
+fn is_plausible_service_port(p: u16) -> bool {
+    p == 80 || p == 443 || p >= 1024
+}
+
+fn read_text_head(path: &Path, max_bytes: usize) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let slice = if bytes.len() > max_bytes {
+        &bytes[..max_bytes]
+    } else {
+        &bytes[..]
+    };
+    Some(String::from_utf8_lossy(slice).into_owned())
+}
+
+// -------------------- Rust (Cargo 单包 / Workspace) 识别 --------------------
+
+#[derive(Debug, Clone)]
+struct RustBinTarget {
+    name: String,
+    src_rel: String,
+}
+
+fn detect_rust_project(dir: &Path) -> Vec<DetectedCandidateVO> {
+    let Ok(root_raw) = fs::read_to_string(dir.join("Cargo.toml")) else {
+        return Vec::new();
+    };
+    let root_doc = parse_simple_toml(&root_raw);
+    let root_clean = clean_path_str(dir);
+
+    let mut out = Vec::new();
+    let ws_members = root_doc.get_string_array("workspace", "members");
+    let ws_excludes = root_doc.get_string_array("workspace", "exclude");
+
+    if !ws_members.is_empty() {
+        let member_dirs = expand_cargo_workspace_members(dir, &ws_members, &ws_excludes);
+        for (rel_norm, m_dir) in member_dirs {
+            if let Ok(m_raw) = fs::read_to_string(m_dir.join("Cargo.toml")) {
+                let m_doc = parse_simple_toml(&m_raw);
+                out.extend(build_rust_candidates_for_crate(
+                    dir,
+                    &root_clean,
+                    &m_dir,
+                    &rel_norm,
+                    &m_doc,
+                    true,
+                ));
+            }
+        }
+    }
+
+    // 单包或包含根 package 的混合 Workspace
+    if root_doc.get_str("package", "name").is_some() {
+        out.extend(build_rust_candidates_for_crate(
+            dir,
+            &root_clean,
+            dir,
+            "",
+            &root_doc,
+            !ws_members.is_empty(),
+        ));
+    }
+
+    out
+}
+
+fn expand_cargo_workspace_members(
+    root: &Path,
+    members: &[String],
+    excludes: &[String],
+) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    let is_excluded = |rel: &str| {
+        excludes.iter().any(|ex| {
+            let ex_norm = ex.replace('\\', "/").trim_matches('/').to_ascii_lowercase();
+            let rel_low = rel.to_ascii_lowercase();
+            if let Some(prefix) = ex_norm.strip_suffix("/*") {
+                rel_low == prefix || rel_low.starts_with(&format!("{prefix}/"))
+            } else {
+                rel_low == ex_norm
+            }
+        })
+    };
+
+    for pattern in members {
+        let pat = pattern.replace('\\', "/").trim_matches('/').to_owned();
+        if pat.is_empty() || pat == "." {
+            continue;
+        }
+        if let Some(prefix) = pat.strip_suffix("/*") {
+            let base = if prefix.is_empty() {
+                root.to_path_buf()
+            } else {
+                root.join(prefix)
+            };
+            if let Ok(entries) = fs::read_dir(&base) {
+                let mut children: Vec<_> = entries.flatten().collect();
+                children.sort_by_key(|e| e.file_name());
+                for e in children {
+                    let p = e.path();
+                    if !p.is_dir() || !p.join("Cargo.toml").is_file() {
+                        continue;
+                    }
+                    let cname = e.file_name().to_string_lossy().into_owned();
+                    let rel = if prefix.is_empty() {
+                        cname
+                    } else {
+                        format!("{prefix}/{cname}")
+                    };
+                    if !is_excluded(&rel) && seen.insert(rel.to_ascii_lowercase()) {
+                        out.push((rel, p));
+                    }
+                }
+            }
+        } else {
+            let p = root.join(&pat);
+            if p.is_dir()
+                && p.join("Cargo.toml").is_file()
+                && !is_excluded(&pat)
+                && seen.insert(pat.to_ascii_lowercase())
+            {
+                out.push((pat, p));
+            }
+        }
+    }
+    out
+}
+
+fn collect_rust_bin_targets(crate_dir: &Path, doc: &SimpleTomlDoc, pkg_name: &str) -> Vec<RustBinTarget> {
+    let mut bins = Vec::new();
+    let mut seen_names = HashSet::new();
+    let mut main_rs_claimed = false;
+
+    if let Some(bin_tables) = doc.arrays_of_tables.get("bin") {
+        for tbl in bin_tables {
+            let name = tbl
+                .get("name")
+                .map(|v| unquote_toml_str(v))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| pkg_name.to_owned());
+            let path = tbl
+                .get("path")
+                .map(|v| unquote_toml_str(v).replace('\\', "/"))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if crate_dir.join("src").join("bin").join(format!("{name}.rs")).is_file() {
+                        format!("src/bin/{name}.rs")
+                    } else {
+                        "src/main.rs".to_owned()
+                    }
+                });
+            if path.eq_ignore_ascii_case("src/main.rs") {
+                main_rs_claimed = true;
+            }
+            if seen_names.insert(name.to_ascii_lowercase()) {
+                bins.push(RustBinTarget { name, src_rel: path });
+            }
+        }
+    }
+
+    let autobins = doc.get_bool("package", "autobins").unwrap_or(true);
+    if autobins {
+        if !main_rs_claimed
+            && crate_dir.join("src").join("main.rs").is_file()
+            && seen_names.insert(pkg_name.to_ascii_lowercase())
+        {
+            bins.push(RustBinTarget {
+                name: pkg_name.to_owned(),
+                src_rel: "src/main.rs".to_owned(),
+            });
+        }
+        if let Ok(entries) = fs::read_dir(crate_dir.join("src").join("bin")) {
+            let mut items: Vec<_> = entries.flatten().collect();
+            items.sort_by_key(|e| e.file_name());
+            for e in items {
+                let p = e.path();
+                if p.is_file()
+                    && p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+                    && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                    && seen_names.insert(stem.to_ascii_lowercase())
+                {
+                    bins.push(RustBinTarget {
+                        name: stem.to_owned(),
+                        src_rel: format!("src/bin/{stem}.rs"),
+                    });
+                } else if p.is_dir() && p.join("main.rs").is_file() {
+                    let bname = e.file_name().to_string_lossy().into_owned();
+                    if seen_names.insert(bname.to_ascii_lowercase()) {
+                        bins.push(RustBinTarget {
+                            name: bname.clone(),
+                            src_rel: format!("src/bin/{bname}/main.rs"),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    bins
+}
+
+fn infer_rust_framework(doc: &SimpleTomlDoc) -> (&'static str, &'static str) {
+    let mut deps: HashSet<String> = HashSet::new();
+    for sec in ["dependencies", "target.'cfg(windows)'.dependencies"] {
+        if let Some(m) = doc.sections.get(sec) {
+            for k in m.keys() {
+                deps.insert(k.to_ascii_lowercase());
+            }
+        }
+    }
+    let has = |k: &str| deps.contains(k);
+    if has("axum") {
+        ("backend", "Rust (Axum)")
+    } else if has("actix-web") {
+        ("backend", "Rust (Actix Web)")
+    } else if has("rocket") {
+        ("backend", "Rust (Rocket)")
+    } else if has("salvo") {
+        ("backend", "Rust (Salvo)")
+    } else if has("poem") {
+        ("backend", "Rust (Poem)")
+    } else if has("warp") {
+        ("backend", "Rust (Warp)")
+    } else if has("ntex") {
+        ("backend", "Rust (Ntex)")
+    } else if has("tonic") {
+        ("backend", "Rust (Tonic gRPC)")
+    } else if has("tauri") {
+        ("backend", "Rust (Tauri)")
+    } else if has("leptos") || has("dioxus") || has("yew") {
+        ("frontend", "Rust (Web)")
+    } else {
+        ("backend", "Rust (Cargo)")
+    }
+}
+
+fn infer_rust_ports(root_dir: &Path, crate_dir: &Path, src_rel: &str, framework: &str) -> Vec<u16> {
+    if let Some(p) = infer_dotenv_port(crate_dir).or_else(|| infer_dotenv_port(root_dir)) {
+        return vec![p];
+    }
+    for cfg_name in ["Rocket.toml", "config.toml", "settings.toml", "application.toml"] {
+        for base in [crate_dir, root_dir] {
+            if let Some(text) = read_text_head(&base.join(cfg_name), 16 * 1024) {
+                if let Some(caps) = re_addr_port().captures(&text)
+                    && let Ok(p) = caps[1].parse::<u16>()
+                    && is_plausible_service_port(p)
+                {
+                    return vec![p];
+                }
+                if let Some(caps) = re_kw_port().captures(&text)
+                    && let Ok(p) = caps[1].parse::<u16>()
+                    && is_plausible_service_port(p)
+                {
+                    return vec![p];
+                }
+            }
+        }
+    }
+    if let Some(src) = read_text_head(&crate_dir.join(src_rel), 32 * 1024) {
+        if let Some(caps) = re_addr_port().captures(&src)
+            && let Ok(p) = caps[1].parse::<u16>()
+            && is_plausible_service_port(p)
+        {
+            return vec![p];
+        }
+        if let Some(caps) = re_kw_port().captures(&src)
+            && let Ok(p) = caps[1].parse::<u16>()
+            && is_plausible_service_port(p)
+        {
+            return vec![p];
+        }
+    }
+    if framework == "Rust (Rocket)" {
+        return vec![8000];
+    }
+    Vec::new()
+}
+
+fn build_rust_candidates_for_crate(
+    root_dir: &Path,
+    root_clean: &str,
+    crate_dir: &Path,
+    member_rel: &str,
+    doc: &SimpleTomlDoc,
+    in_workspace: bool,
+) -> Vec<DetectedCandidateVO> {
+    let pkg_name = doc
+        .get_str("package", "name")
+        .or_else(|| {
+            crate_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "rust-app".to_owned());
+    let description = doc.get_str("package", "description").unwrap_or_default();
+    let default_run = doc.get_str("package", "default-run").unwrap_or_default();
+
+    let bins = collect_rust_bin_targets(crate_dir, doc, &pkg_name);
+    if bins.is_empty() {
+        return Vec::new();
+    }
+
+    let (category, framework) = infer_rust_framework(doc);
+    let multi_bins = bins.len() > 1;
+    let mut out = Vec::new();
+
+    for bin in &bins {
+        let need_bin_flag = multi_bins
+            || (!bin.name.eq_ignore_ascii_case(&pkg_name) && default_run != bin.name)
+            || (!crate_dir.join("src").join("main.rs").is_file() && default_run != bin.name);
+
+        let (run_dev, run_rel) = if in_workspace {
+            if need_bin_flag {
+                (
+                    format!("cargo run -p {pkg_name} --bin {}", bin.name),
+                    format!("cargo run --release -p {pkg_name} --bin {}", bin.name),
+                )
+            } else {
+                (
+                    format!("cargo run -p {pkg_name}"),
+                    format!("cargo run --release -p {pkg_name}"),
+                )
+            }
+        } else if need_bin_flag {
+            (
+                format!("cargo run --bin {}", bin.name),
+                format!("cargo run --release --bin {}", bin.name),
+            )
+        } else {
+            ("cargo run".to_owned(), "cargo run --release".to_owned())
+        };
+
+        let sub_module = match (member_rel.is_empty(), multi_bins) {
+            (true, false) => String::new(),
+            (true, true) => format!("bin/{}", bin.name),
+            (false, false) => member_rel.to_owned(),
+            (false, true) => format!("{member_rel}/{}", bin.name),
+        };
+        let display_name = if multi_bins && !bin.name.eq_ignore_ascii_case(&pkg_name) {
+            format!("{pkg_name} ({})", bin.name)
+        } else {
+            bin.name.clone()
+        };
+        let inferred_ports = infer_rust_ports(root_dir, crate_dir, &bin.src_rel, framework);
+
+        out.push(DetectedCandidateVO {
+            name: display_name,
+            description: description.clone(),
+            root_dir: root_clean.to_owned(),
+            work_dir: root_clean.to_owned(),
+            sub_module,
+            category: category.to_owned(),
+            language: "Rust".to_owned(),
+            framework: framework.to_owned(),
+            package_manager: "cargo".to_owned(),
+            java_version: String::new(),
+            matched_jdk_home: String::new(),
+            available_scripts: vec![run_dev.clone(), run_rel],
+            default_command: run_dev,
+            install_command: "cargo fetch".to_owned(),
+            deps_installed: true,
+            inferred_ports,
+        });
+    }
+
+    out
+}
+
+// -------------------- Python (uv / Poetry / venv / pip) 识别 --------------------
+
+fn infer_python_entry_port(dir: &Path, entry_rel: Option<&str>) -> Option<u16> {
+    if let Some(p) = infer_dotenv_port(dir) {
+        return Some(p);
+    }
+    if let Some(rel) = entry_rel
+        && let Some(src) = read_text_head(&dir.join(rel), 16 * 1024)
+    {
+        if let Some(caps) = re_kw_port().captures(&src)
+            && let Ok(p) = caps[1].parse::<u16>()
+            && is_plausible_service_port(p)
+        {
+            return Some(p);
+        }
+        if let Some(caps) = re_addr_port().captures(&src)
+            && let Ok(p) = caps[1].parse::<u16>()
+            && is_plausible_service_port(p)
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn detect_python_project(
+    dir: &Path,
+    tc: &ToolchainSummaryVO,
+    require_meta_file: bool,
+) -> Option<DetectedCandidateVO> {
+    let has_strict_meta = [
+        "pyproject.toml",
+        "requirements.txt",
+        "uv.lock",
+        "poetry.lock",
+        "Pipfile",
+        "manage.py",
+    ]
+    .iter()
+    .any(|f| dir.join(f).is_file());
+
+    let has_entry_file = [
+        "run.py",
+        "main.py",
+        "app.py",
+        "server.py",
+        "wsgi.py",
+        "Home.py",
+        "streamlit_app.py",
+    ]
+    .iter()
+    .any(|f| dir.join(f).is_file())
+        || dir.join("app").join("main.py").is_file()
+        || dir.join("src").join("main.py").is_file()
+        || dir.join("src").join("app").join("main.py").is_file();
+
+    if require_meta_file && !has_strict_meta {
+        return None;
+    }
+    if !has_strict_meta && !has_entry_file {
         return None;
     }
 
-    let mut py_cmd = "python".to_owned();
-    for venv_rel in [r".venv\Scripts\python.exe", r"venv\Scripts\python.exe", r"env\Scripts\python.exe"] {
+    let mut venv_py: Option<String> = None;
+    for venv_rel in [
+        r".venv\Scripts\python.exe",
+        r"venv\Scripts\python.exe",
+        r"env\Scripts\python.exe",
+    ] {
         let vp = dir.join(venv_rel);
         if vp.is_file() {
-            py_cmd = format!("\"{}\"", vp.display());
+            venv_py = Some(format!("\"{}\"", vp.display()));
             break;
         }
     }
 
+    let pyproject_raw = fs::read_to_string(dir.join("pyproject.toml")).ok();
+    let pyproject_doc = pyproject_raw.as_deref().map(parse_simple_toml);
+
     let mut deps_text = String::new();
-    if let Ok(s) = fs::read_to_string(dir.join("requirements.txt")) {
-        deps_text.push_str(&s.to_ascii_lowercase());
+    for dep_file in ["requirements.txt", "pyproject.toml", "Pipfile"] {
+        if let Ok(s) = fs::read_to_string(dir.join(dep_file)) {
+            deps_text.push_str(&s.to_ascii_lowercase());
+            deps_text.push('\n');
+        }
     }
-    if let Ok(s) = fs::read_to_string(dir.join("pyproject.toml")) {
-        deps_text.push_str(&s.to_ascii_lowercase());
-    }
+
+    let has_uv_signal = dir.join("uv.lock").is_file()
+        || pyproject_doc
+            .as_ref()
+            .is_some_and(|d| d.has_section_prefix("tool.uv"));
+    let has_poetry_signal = dir.join("poetry.lock").is_file()
+        || pyproject_doc
+            .as_ref()
+            .is_some_and(|d| d.has_section_prefix("tool.poetry"));
+
+    let (package_manager, py_cmd, install_cmd, deps_installed) =
+        if has_uv_signal && !tc.uv_bin.is_empty() {
+            let inst = if dir.join("pyproject.toml").is_file() {
+                "uv sync".to_owned()
+            } else if dir.join("requirements.txt").is_file() {
+                "uv venv && uv pip install -r requirements.txt".to_owned()
+            } else {
+                String::new()
+            };
+            ("uv".to_owned(), "uv run python".to_owned(), inst, venv_py.is_some())
+        } else if has_poetry_signal && !tc.poetry_bin.is_empty() {
+            (
+                "poetry".to_owned(),
+                "poetry run python".to_owned(),
+                "poetry install".to_owned(),
+                true,
+            )
+        } else {
+            let cmd = venv_py.clone().unwrap_or_else(|| "python".to_owned());
+            let inst = if dir.join("requirements.txt").is_file() {
+                format!("{cmd} -m pip install -r requirements.txt")
+            } else if dir.join("pyproject.toml").is_file() {
+                if !tc.uv_bin.is_empty() {
+                    "uv sync".to_owned()
+                } else {
+                    format!("{cmd} -m pip install -e .")
+                }
+            } else {
+                String::new()
+            };
+            ("python".to_owned(), cmd, inst, true)
+        };
+
+    let is_asgi = deps_text.contains("fastapi")
+        || deps_text.contains("uvicorn")
+        || deps_text.contains("starlette");
+    let is_flask = deps_text.contains("flask");
+    let is_streamlit = deps_text.contains("streamlit");
+    let is_gradio = deps_text.contains("gradio");
+    let is_litestar = deps_text.contains("litestar");
 
     let mut framework = "Python Service";
     let mut options = Vec::new();
     let mut ports = Vec::new();
-    let is_asgi = deps_text.contains("fastapi") || deps_text.contains("uvicorn") || deps_text.contains("starlette");
+
+    let mut add_opt = |c: String| {
+        if !c.is_empty() && !options.contains(&c) {
+            options.push(c);
+        }
+    };
 
     if dir.join("manage.py").is_file() {
         framework = "Django";
-        options.push(format!("{py_cmd} manage.py runserver 127.0.0.1:8000"));
-        ports.push(8000);
+        let port = infer_python_entry_port(dir, Some("manage.py")).unwrap_or(8000);
+        add_opt(format!("{py_cmd} manage.py runserver 127.0.0.1:{port}"));
+        if let Some(vp) = &venv_py
+            && *vp != py_cmd
+        {
+            add_opt(format!("{vp} manage.py runserver 127.0.0.1:{port}"));
+        }
+        ports.push(port);
+    } else if is_streamlit
+        && let Some(entry) = ["streamlit_app.py", "app.py", "main.py", "Home.py"]
+            .into_iter()
+            .find(|f| dir.join(f).is_file())
+    {
+        framework = "Streamlit";
+        let port = infer_python_entry_port(dir, Some(entry)).unwrap_or(8501);
+        add_opt(format!("{py_cmd} -m streamlit run {entry} --server.port {port}"));
+        ports.push(port);
+    } else if is_gradio
+        && let Some(entry) = ["app.py", "main.py", "run.py"]
+            .into_iter()
+            .find(|f| dir.join(f).is_file())
+    {
+        framework = "Gradio";
+        let port = infer_python_entry_port(dir, Some(entry)).unwrap_or(7860);
+        add_opt(format!("{py_cmd} {entry}"));
+        ports.push(port);
     } else if dir.join("run.py").is_file() {
         if is_asgi {
             framework = "FastAPI / Starlette";
-        }
-        options.push(format!("{py_cmd} run.py"));
-    } else if is_asgi && dir.join("app").join("main.py").is_file() {
-        framework = "FastAPI (Uvicorn)";
-        options.push(format!("{py_cmd} -m uvicorn app.main:app --host 127.0.0.1 --port 8000"));
-        ports.push(8000);
-    } else if is_asgi && dir.join("main.py").is_file() {
-        framework = "FastAPI (Uvicorn)";
-        options.push(format!("{py_cmd} -m uvicorn main:app --host 127.0.0.1 --port 8000"));
-        ports.push(8000);
-    } else if dir.join("main.py").is_file() {
-        options.push(format!("{py_cmd} main.py"));
-    } else if dir.join("app.py").is_file() {
-        if deps_text.contains("flask") {
+        } else if is_flask {
             framework = "Flask";
-            ports.push(5000);
         }
-        options.push(format!("{py_cmd} app.py"));
+        add_opt(format!("{py_cmd} run.py"));
+        if let Some(p) = infer_python_entry_port(dir, Some("run.py")) {
+            ports.push(p);
+        }
+    } else if is_asgi
+        && let Some((entry_rel, asgi_target)) = [
+            ("app/main.py", "app.main:app"),
+            ("src/app/main.py", "src.app.main:app"),
+            ("src/main.py", "src.main:app"),
+            ("main.py", "main:app"),
+            ("app.py", "app:app"),
+            ("server.py", "server:app"),
+        ]
+        .into_iter()
+        .find(|(rel, _)| dir.join(rel).is_file())
+    {
+        framework = "FastAPI (Uvicorn)";
+        let port = infer_python_entry_port(dir, Some(entry_rel)).unwrap_or(8000);
+        add_opt(format!(
+            "{py_cmd} -m uvicorn {asgi_target} --host 127.0.0.1 --port {port}"
+        ));
+        add_opt(format!(
+            "{py_cmd} -m uvicorn {asgi_target} --host 127.0.0.1 --port {port} --reload"
+        ));
+        if let Some(vp) = &venv_py
+            && *vp != py_cmd
+        {
+            add_opt(format!(
+                "{vp} -m uvicorn {asgi_target} --host 127.0.0.1 --port {port}"
+            ));
+        }
+        ports.push(port);
+    } else if is_litestar
+        && let Some(entry_rel) = ["app.py", "main.py", "app/main.py"]
+            .into_iter()
+            .find(|rel| dir.join(rel).is_file())
+    {
+        framework = "Litestar";
+        let port = infer_python_entry_port(dir, Some(entry_rel)).unwrap_or(8000);
+        add_opt(format!(
+            "{py_cmd} -m litestar run --host 127.0.0.1 --port {port}"
+        ));
+        ports.push(port);
+    } else if is_flask
+        && let Some(entry) = ["app.py", "wsgi.py", "main.py"]
+            .into_iter()
+            .find(|f| dir.join(f).is_file())
+    {
+        framework = "Flask";
+        let port = infer_python_entry_port(dir, Some(entry)).unwrap_or(5000);
+        add_opt(format!("{py_cmd} {entry}"));
+        add_opt(format!(
+            "{py_cmd} -m flask run --host 127.0.0.1 --port {port}"
+        ));
+        ports.push(port);
+    } else if let Some(entry) = ["main.py", "app.py", "server.py", "src/main.py"]
+        .into_iter()
+        .find(|f| dir.join(f).is_file())
+    {
+        add_opt(format!("{py_cmd} {entry}"));
+        if let Some(p) = infer_python_entry_port(dir, Some(entry)) {
+            ports.push(p);
+        }
+    } else if let Some(doc) = &pyproject_doc {
+        let scripts = doc
+            .sections
+            .get("project.scripts")
+            .or_else(|| doc.sections.get("tool.poetry.scripts"));
+        if let Some(sc_map) = scripts
+            && let Some((script_name, target_raw)) = sc_map.iter().next()
+        {
+            if package_manager == "uv" {
+                add_opt(format!("uv run {script_name}"));
+            } else if package_manager == "poetry" {
+                add_opt(format!("poetry run {script_name}"));
+            } else {
+                let target = unquote_toml_str(target_raw);
+                let mod_path = target.split(':').next().unwrap_or("").trim();
+                if !mod_path.is_empty() {
+                    add_opt(format!("{py_cmd} -m {mod_path}"));
+                }
+            }
+            if let Some(p) = infer_dotenv_port(dir) {
+                ports.push(p);
+            }
+        }
     }
 
     if options.is_empty() {
         return None;
     }
 
-    let install_cmd = if dir.join("requirements.txt").is_file() {
-        format!("{py_cmd} -m pip install -r requirements.txt")
-    } else {
-        String::new()
-    };
+    let proj_name = pyproject_doc
+        .as_ref()
+        .and_then(|d| {
+            d.get_str("project", "name")
+                .or_else(|| d.get_str("tool.poetry", "name"))
+        })
+        .unwrap_or_else(|| {
+            dir.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("python-service")
+                .to_owned()
+        });
+    let description = pyproject_doc
+        .as_ref()
+        .and_then(|d| {
+            d.get_str("project", "description")
+                .or_else(|| d.get_str("tool.poetry", "description"))
+        })
+        .unwrap_or_default();
+
     let clean = clean_path_str(dir);
     Some(DetectedCandidateVO {
-        name: dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("python-service")
-            .to_owned(),
-        description: String::new(),
+        name: proj_name,
+        description,
         root_dir: clean.clone(),
         work_dir: clean,
         sub_module: String::new(),
         category: "backend".to_owned(),
         language: "Python".to_owned(),
         framework: framework.to_owned(),
-        package_manager: "python".to_owned(),
+        package_manager,
         java_version: String::new(),
         matched_jdk_home: String::new(),
         default_command: options[0].clone(),
         available_scripts: options,
         install_command: install_cmd,
-        deps_installed: true,
+        deps_installed,
         inferred_ports: ports,
     })
 }

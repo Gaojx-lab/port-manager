@@ -17,9 +17,9 @@ use pm_core::{
 };
 use pm_state::{
     ActiveOverlay, AppState, CaretMove, InputSlot, KillConfirmState, LogViewerState, NavTab,
-    PortDisplayRow, PortSortCol, ProcSortCol, ProjectCandidatesState, ProjectFormState,
-    PurityMode, PurityTab, RebootModalState, RebootMode, ScriptFormState, ThemeId, ThemeMode,
-    parse_env_overrides, parse_ports_csv,
+    PortDisplayRow, PortSortCol, ProcSortCol, ProjViewMode, ProjectCandidatesState,
+    ProjectFormState, PurityMode, PurityTab, RebootModalState, RebootMode, ScriptFormState,
+    ThemeId, ThemeMode, parse_env_overrides, parse_ports_csv,
 };
 use pm_ui::{
     HitCursor, MenuEntry, Painter, PillSnapshot, PmUi, Theme, UiAction, draw_floating_pill,
@@ -243,6 +243,24 @@ impl AppHandler {
         update_tray_tooltip(hwnd, &tip);
     }
 
+    fn recount_local_projects(&mut self) {
+        let p = &mut self.state.projects;
+        p.total = p.items.len();
+        p.running_count = p
+            .items
+            .iter()
+            .filter(|i| i.runtime.state == "RUNNING")
+            .count();
+        p.starting_count = p
+            .items
+            .iter()
+            .filter(|i| matches!(i.runtime.state.as_str(), "STARTING" | "INSTALLING"))
+            .count();
+        p.favorite_count = p.items.iter().filter(|i| i.favorite).count();
+        p.frontend_count = p.items.iter().filter(|i| i.category == "frontend").count();
+        p.backend_count = p.total.saturating_sub(p.frontend_count);
+    }
+
     fn trigger_full_refresh(&mut self) {
         self.last_refresh_at = Instant::now();
         self.hub.spawn_full_refresh(self.state.port_listen_only);
@@ -263,6 +281,18 @@ impl AppHandler {
                     self.state.projects = projects;
                     self.state.scripts = scripts;
                     self.state.telemetry = telemetry;
+                    self.state.busy_label = None;
+                    self.sync_pill(hwnd);
+                    self.update_tray_tip(hwnd);
+                }
+                WorkerEvent::ProjectsLoaded(projects) => {
+                    self.state.projects = projects;
+                    self.state.busy_label = None;
+                    self.sync_pill(hwnd);
+                    self.update_tray_tip(hwnd);
+                }
+                WorkerEvent::ScriptsLoaded(scripts) => {
+                    self.state.scripts = scripts;
                     self.state.busy_label = None;
                     self.sync_pill(hwnd);
                     self.update_tray_tip(hwnd);
@@ -435,6 +465,247 @@ impl AppHandler {
         }
     }
 
+    fn show_project_node_menu(&mut self, hwnd: HWND, node_id: &str) {
+        let tree = self.state.project_tree();
+        let (dir_path, root_dir, is_project, idle_ids, active_ids) =
+            if let Some(node) = tree.find_node(node_id) {
+                (
+                    node.dir_path.clone(),
+                    node.root_dir.clone(),
+                    node.kind == pm_state::ProjectTreeNodeKind::Project && !node.root_dir.is_empty(),
+                    node.idle_ids.clone(),
+                    node.active_ids.clone(),
+                )
+            } else if let Some(g) = self
+                .state
+                .project_groups()
+                .into_iter()
+                .find(|g| g.root_dir == node_id)
+            {
+                let idle: Vec<String> = g
+                    .items
+                    .iter()
+                    .filter(|i| {
+                        !matches!(
+                            i.runtime.state.as_str(),
+                            "RUNNING" | "STARTING" | "INSTALLING"
+                        )
+                    })
+                    .map(|i| i.id.clone())
+                    .collect();
+                let active: Vec<String> = g
+                    .items
+                    .iter()
+                    .filter(|i| {
+                        matches!(
+                            i.runtime.state.as_str(),
+                            "RUNNING" | "STARTING" | "INSTALLING"
+                        )
+                    })
+                    .map(|i| i.id.clone())
+                    .collect();
+                (g.root_dir.clone(), g.root_dir, true, idle, active)
+            } else {
+                return;
+            };
+
+        let mut entries = Vec::new();
+        let mut actions: Vec<UiAction> = Vec::new();
+
+        if !dir_path.is_empty() {
+            entries.push(MenuEntry::item("在资源管理器中打开目录"));
+            actions.push(UiAction::ProjOpenExplorer(dir_path.clone()));
+            entries.push(MenuEntry::item("复制目录路径"));
+            actions.push(UiAction::HomeCopyText("目录路径".into(), dir_path));
+        }
+
+        let start_entry = if idle_ids.is_empty() {
+            MenuEntry::item("启动未运行服务").disabled().sep()
+        } else {
+            MenuEntry::item(format!("启动未运行服务 ({})", idle_ids.len())).sep()
+        };
+        entries.push(start_entry);
+        actions.push(UiAction::ProjBatchStartIds(idle_ids));
+
+        let stop_entry = if active_ids.is_empty() {
+            MenuEntry::item("停止运行中服务").disabled()
+        } else {
+            MenuEntry::item(format!("停止运行中服务 ({})", active_ids.len())).danger()
+        };
+        entries.push(stop_entry);
+        actions.push(UiAction::ProjBatchStopIds(active_ids));
+
+        if is_project && !root_dir.is_empty() {
+            entries.push(MenuEntry::item("移除整个项目组").danger().sep());
+            actions.push(UiAction::ProjDeleteGroup(root_dir));
+        }
+
+        let width = 208.0;
+        let height = measure_popup_menu_height(&entries);
+        let Ok(painter) = Painter::new() else {
+            return;
+        };
+        let theme = Theme::resolve(self.state.theme_id, self.state.theme_mode);
+        let menu = Direct2DPopupMenu {
+            painter,
+            theme,
+            entries,
+            width,
+            height,
+        };
+        if let Some(idx) = show_popup_menu(hwnd, width, height, false, menu)
+            && let Some(act) = actions.into_iter().nth(idx)
+        {
+            self.handle_action(hwnd, act);
+            invalidate_window(hwnd);
+        }
+    }
+
+    fn show_project_service_menu(&mut self, hwnd: HWND, proj_id: &str) {
+        let Some(p) = self
+            .state
+            .projects
+            .items
+            .iter()
+            .find(|x| x.id == proj_id)
+            .cloned()
+        else {
+            return;
+        };
+
+        let mut entries = Vec::new();
+        let mut actions: Vec<UiAction> = Vec::new();
+
+        entries.push(MenuEntry::item("查看实时日志"));
+        actions.push(UiAction::ProjOpenLogs(p.id.clone()));
+
+        if let Some(url) = p.runtime.access_urls.first() {
+            entries.push(MenuEntry::item("在浏览器中访问"));
+            actions.push(UiAction::ProjOpenUrl(url.clone()));
+        }
+
+        entries.push(MenuEntry::item("打开工作目录").sep());
+        actions.push(UiAction::ProjOpenExplorer(p.work_dir.clone()));
+
+        entries.push(MenuEntry::item("编辑项目配置"));
+        actions.push(UiAction::ProjOpenEdit(p.id.clone()));
+
+        if !p.install_command.is_empty() {
+            entries.push(MenuEntry::item("安装 / 同步依赖"));
+            actions.push(UiAction::ProjInstallDeps(p.id.clone()));
+        }
+        if p.package_manager == "maven" {
+            entries.push(MenuEntry::item("强制重编并启动"));
+            actions.push(UiAction::ProjRebuildStart(p.id.clone()));
+        }
+
+        entries.push(MenuEntry::item("移除此服务").danger().sep());
+        actions.push(UiAction::ProjDelete(p.id.clone()));
+
+        let width = 196.0;
+        let height = measure_popup_menu_height(&entries);
+        let Ok(painter) = Painter::new() else {
+            return;
+        };
+        let theme = Theme::resolve(self.state.theme_id, self.state.theme_mode);
+        let menu = Direct2DPopupMenu {
+            painter,
+            theme,
+            entries,
+            width,
+            height,
+        };
+        if let Some(idx) = show_popup_menu(hwnd, width, height, false, menu)
+            && let Some(act) = actions.into_iter().nth(idx)
+        {
+            self.handle_action(hwnd, act);
+            invalidate_window(hwnd);
+        }
+    }
+
+    fn show_script_menu(&mut self, hwnd: HWND, script_id: &str) {
+        let Some(s) = self
+            .state
+            .scripts
+            .items
+            .iter()
+            .find(|x| x.id == script_id)
+            .cloned()
+        else {
+            return;
+        };
+
+        let mut entries = Vec::new();
+        let mut actions: Vec<UiAction> = Vec::new();
+
+        entries.push(MenuEntry::item("查看实时日志"));
+        actions.push(UiAction::ScriptOpenLogs(s.id.clone()));
+
+        for (i, u) in s.runtime.access_urls.iter().take(4).enumerate() {
+            let lbl = if s.runtime.access_urls.len() == 1 {
+                "在浏览器中访问".to_owned()
+            } else {
+                format!("访问地址 {}：{}", i + 1, u)
+            };
+            entries.push(MenuEntry::item(lbl));
+            actions.push(UiAction::ScriptOpenUrl(u.clone()));
+        }
+        if let Some(u0) = s.runtime.access_urls.first() {
+            entries.push(MenuEntry::item("复制访问地址"));
+            actions.push(UiAction::HomeCopyText("访问地址".into(), u0.clone()));
+        }
+
+        entries.push(
+            MenuEntry::item(if s.auto_start {
+                "关闭随软件自启动"
+            } else {
+                "开启随软件自启动"
+            })
+            .sep(),
+        );
+        actions.push(UiAction::ScriptToggleAutoStart(s.id.clone()));
+
+        entries.push(MenuEntry::item("上移编排顺序"));
+        actions.push(UiAction::ScriptMoveOrder(s.id.clone(), -1));
+
+        entries.push(MenuEntry::item("下移编排顺序"));
+        actions.push(UiAction::ScriptMoveOrder(s.id.clone(), 1));
+
+        let work_dir = if !s.profile.effective_work_dir.is_empty() {
+            s.profile.effective_work_dir.clone()
+        } else {
+            s.path.clone()
+        };
+        entries.push(MenuEntry::item("打开所在目录").sep());
+        actions.push(UiAction::ScriptOpenExplorer(work_dir));
+
+        entries.push(MenuEntry::item("编辑脚本配置"));
+        actions.push(UiAction::ScriptOpenEdit(s.id.clone()));
+
+        entries.push(MenuEntry::item("移除此脚本").danger().sep());
+        actions.push(UiAction::ScriptDelete(s.id.clone()));
+
+        let width = 224.0;
+        let height = measure_popup_menu_height(&entries);
+        let Ok(painter) = Painter::new() else {
+            return;
+        };
+        let theme = Theme::resolve(self.state.theme_id, self.state.theme_mode);
+        let menu = Direct2DPopupMenu {
+            painter,
+            theme,
+            entries,
+            width,
+            height,
+        };
+        if let Some(idx) = show_popup_menu(hwnd, width, height, false, menu)
+            && let Some(act) = actions.into_iter().nth(idx)
+        {
+            self.handle_action(hwnd, act);
+            invalidate_window(hwnd);
+        }
+    }
+
     fn show_port_context_menu(&mut self, hwnd: HWND, row: &PortDisplayRow) {
         let is_estab_tcp = row.protocol == "TCP" && row.status == "ESTABLISHED" && row.remote_port.is_some();
         let has_pid = row.pid.is_some();
@@ -579,15 +850,15 @@ impl AppHandler {
             } else {
                 "显示桌面悬浮胶囊"
             }),
-            MenuEntry::item("前往：首页快捷启动台").sep(),
-            MenuEntry::item("前往：项目启动器"),
-            MenuEntry::item("前往：BAT 脚本服务"),
-            MenuEntry::item("前往：端口与进程监控"),
-            MenuEntry::item("前往：进程管理 (Velt)"),
-            MenuEntry::item("前往：性能监控 (Velt)"),
-            MenuEntry::item("前往：内存清理 (Velt)"),
-            MenuEntry::item("一键温和清理内存").sep(),
-            MenuEntry::item("一键深度清理内存"),
+            MenuEntry::item("前往：工作台").sep(),
+            MenuEntry::item("前往：本地工程"),
+            MenuEntry::item("前往：托管脚本"),
+            MenuEntry::item("前往：端口监听"),
+            MenuEntry::item("前往：活动进程"),
+            MenuEntry::item("前往：实时遥测"),
+            MenuEntry::item("前往：内存优化"),
+            MenuEntry::item("一键轻度释放内存").sep(),
+            MenuEntry::item("一键深度优化内存"),
             MenuEntry::item("切换浅色 / 深色外观").sep(),
             MenuEntry::item("停止全部托管服务并退出").danger().sep(),
         ];
@@ -959,13 +1230,16 @@ impl AppHandler {
             UiAction::ProjSetView(v) => self.state.proj_view = v,
             UiAction::ProjExpandAll => self.state.collapsed_proj_groups.clear(),
             UiAction::ProjCollapseAll => {
-                let roots: Vec<String> = self
-                    .state
-                    .project_groups()
-                    .into_iter()
-                    .map(|g| g.root_dir)
-                    .collect();
-                self.state.collapsed_proj_groups = roots.into_iter().collect();
+                let keys: Vec<String> = match self.state.proj_view {
+                    ProjViewMode::Tree => self.state.project_tree().all_folder_ids,
+                    ProjViewMode::Flat => self
+                        .state
+                        .project_groups()
+                        .into_iter()
+                        .map(|g| g.root_dir)
+                        .collect(),
+                };
+                self.state.collapsed_proj_groups = keys.into_iter().collect();
             }
             UiAction::ProjToggleGroup(root) => {
                 if !self.state.collapsed_proj_groups.remove(&root) {
@@ -979,8 +1253,41 @@ impl AppHandler {
                 self.hub.spawn_project_action(ProjectOp::StopGroup(root))
             }
             UiAction::ProjDeleteGroup(root) => {
-                self.hub.spawn_project_action(ProjectOp::DeleteGroup(root))
+                let target_norm = pm_state::project_tree::normalize_dir_path(&root);
+                self.state.projects.items.retain(|it| {
+                    let r = if it.root_dir.is_empty() {
+                        &it.work_dir
+                    } else {
+                        &it.root_dir
+                    };
+                    let keep = !pm_state::project_tree::normalize_dir_path(r)
+                        .eq_ignore_ascii_case(&target_norm);
+                    if !keep {
+                        self.state.home_selected_projs.remove(&it.id);
+                    }
+                    keep
+                });
+                self.recount_local_projects();
+                invalidate_window(hwnd);
+                self.hub.spawn_project_action(ProjectOp::DeleteGroup(root));
             }
+            UiAction::ProjBatchStartIds(ids) => {
+                if !ids.is_empty() {
+                    self.hub.spawn_project_action(ProjectOp::BatchStart(ids));
+                }
+            }
+            UiAction::ProjBatchStopIds(ids) => {
+                if !ids.is_empty() {
+                    self.hub.spawn_project_action(ProjectOp::BatchStop(ids));
+                }
+            }
+            UiAction::ProjOpenNodeMenu(node_id) => {
+                self.show_project_node_menu(hwnd, &node_id);
+            }
+            UiAction::ProjOpenServiceMenu(proj_id) => {
+                self.show_project_service_menu(hwnd, &proj_id);
+            }
+            UiAction::ProjSelectService(_) => {}
             UiAction::ProjPickDir => {
                 if let Some(dir) =
                     pick_folder_dialog(hwnd, "选择前端或后端项目文件夹（自动识别语言与多模块）")
@@ -1045,7 +1352,13 @@ impl AppHandler {
             UiAction::ProjStop(id) => self.hub.spawn_project_action(ProjectOp::Stop(id)),
             UiAction::ProjRestart(id) => self.hub.spawn_project_action(ProjectOp::Restart(id)),
             UiAction::ProjToggleFav(id) => self.hub.spawn_project_action(ProjectOp::ToggleFav(id)),
-            UiAction::ProjDelete(id) => self.hub.spawn_project_action(ProjectOp::Delete(id)),
+            UiAction::ProjDelete(id) => {
+                self.state.projects.items.retain(|it| it.id != id);
+                self.state.home_selected_projs.remove(&id);
+                self.recount_local_projects();
+                invalidate_window(hwnd);
+                self.hub.spawn_project_action(ProjectOp::Delete(id));
+            }
             UiAction::ProjOpenLogs(id) => self.open_log_viewer(true, &id),
             UiAction::ProjOpenUrl(u) | UiAction::ScriptOpenUrl(u) => {
                 if let Err(e) = open_url_in_browser(&u) {
@@ -1118,8 +1431,18 @@ impl AppHandler {
             UiAction::ScriptMoveOrder(id, dir) => {
                 self.hub.spawn_script_action(ScriptOp::MoveOrder(id, dir))
             }
-            UiAction::ScriptDelete(id) => self.hub.spawn_script_action(ScriptOp::Delete(id)),
+            UiAction::ScriptDelete(id) => {
+                self.state.scripts.items.retain(|it| it.id != id);
+                self.state.home_selected_scripts.remove(&id);
+                self.state.scripts.total = self.state.scripts.items.len();
+                self.state.scripts.auto_start_count =
+                    self.state.scripts.items.iter().filter(|s| s.auto_start).count();
+                invalidate_window(hwnd);
+                self.hub.spawn_script_action(ScriptOp::Delete(id));
+            }
             UiAction::ScriptOpenLogs(id) => self.open_log_viewer(false, &id),
+            UiAction::ScriptOpenMenu(id) => self.show_script_menu(hwnd, &id),
+            UiAction::ScriptSelect(_) => {}
 
             // ==================== 端口与进程监控 ====================
             UiAction::PortSetView(v) => {
@@ -2075,14 +2398,49 @@ impl WindowHandler for AppHandler {
     }
 
     fn on_mouse_right_up(&mut self, hwnd: HWND, x: f32, y: f32) {
+        if !matches!(self.state.overlay, ActiveOverlay::None) {
+            return;
+        }
         if self.state.active_tab == NavTab::Ports
-            && matches!(self.state.overlay, ActiveOverlay::None)
             && let Some(UiAction::PortSelectRow(key)) = self.ui.hit_test(x, y)
         {
             self.state.port_selected_row_key = Some(key.clone());
             let (rows, _, _) = self.state.visible_port_rows_paged();
             if let Some(row) = rows.iter().find(|r| r.row_key == key) {
                 self.show_port_context_menu(hwnd, row);
+            }
+            return;
+        }
+        if self.state.active_tab == NavTab::Projects
+            && let Some(act) = self.ui.hit_test(x, y)
+        {
+            match act {
+                UiAction::ProjToggleGroup(node_id) | UiAction::ProjOpenNodeMenu(node_id) => {
+                    self.show_project_node_menu(hwnd, &node_id);
+                }
+                UiAction::ProjSelectService(id)
+                | UiAction::ProjOpenServiceMenu(id)
+                | UiAction::ProjOpenLogs(id)
+                | UiAction::ProjStart(id)
+                | UiAction::ProjStop(id) => {
+                    self.show_project_service_menu(hwnd, &id);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.state.active_tab == NavTab::Scripts
+            && let Some(act) = self.ui.hit_test(x, y)
+        {
+            match act {
+                UiAction::ScriptSelect(id)
+                | UiAction::ScriptOpenMenu(id)
+                | UiAction::ScriptOpenLogs(id)
+                | UiAction::ScriptStart(id)
+                | UiAction::ScriptStop(id) => {
+                    self.show_script_menu(hwnd, &id);
+                }
+                _ => {}
             }
         }
     }

@@ -51,16 +51,16 @@ fn nav_badge_count(state: &AppState, tab: NavTab) -> Option<usize> {
 
 fn primary_action_label(tab: NavTab) -> Option<&'static str> {
     match tab {
-        NavTab::Home | NavTab::Projects => Some("+ 添加项目"),
+        NavTab::Home | NavTab::Projects => Some("+ 添加工程"),
         NavTab::Scripts => Some("+ 添加脚本"),
         NavTab::Ports => Some("导出 CSV"),
-        NavTab::Processes => Some("温和清内存"),
+        NavTab::Processes => Some("轻度释放"),
         NavTab::Performance => Some("立即采样"),
-        NavTab::Startup => Some("+ 添加启动项"),
+        NavTab::Startup => Some("+ 新增自启"),
         NavTab::Services => Some("刷新服务"),
-        NavTab::Memory => Some("深度清理内存"),
+        NavTab::Memory => Some("深度优化"),
         NavTab::FileLock => Some("选择文件..."),
-        NavTab::Purity => Some("一键检测出口"),
+        NavTab::Purity => Some("开始体检"),
         NavTab::Settings => Some("导出备份"),
     }
 }
@@ -292,21 +292,42 @@ pub fn draw_shell(
         );
         ctx.push_hit(tog_r, UiAction::ToggleSidebar, HitCursor::Hand);
 
-        // 左侧三分组导航项（开发服务 / 任务管理 / 运维工具）
-        let mut ny = 52.0f32;
+        // 左侧三分组导航项（工作区 / 系统 / 工具）
+        let mut ny = 50.0f32;
         for (idx, tab) in NavTab::ALL.iter().copied().enumerate() {
-            if idx == 4 || idx == 9 {
-                ctx.painter.draw_line(
-                    12.0,
-                    ny + 3.0,
-                    side_w - 12.0,
-                    ny + 3.0,
-                    ctx.theme.border,
-                    1.0,
-                );
-                ny += 8.0;
+            let group_label = match idx {
+                0 => Some("工作区"),
+                4 => Some("系统"),
+                9 => Some("工具"),
+                _ => None,
+            };
+            if let Some(glbl) = group_label {
+                if idx > 0 {
+                    ny += 5.0;
+                    if state.sidebar_collapsed {
+                        ctx.painter.draw_line(
+                            14.0,
+                            ny,
+                            side_w - 14.0,
+                            ny,
+                            ctx.theme.border,
+                            1.0,
+                        );
+                        ny += 6.0;
+                    }
+                }
+                if !state.sidebar_collapsed {
+                    ctx.painter.draw_text(
+                        glbl,
+                        Rect::new(16.0, ny, side_w - 32.0, 16.0),
+                        FontStyle::Caption,
+                        TextAlign::Left,
+                        ctx.theme.text_3,
+                    );
+                    ny += 18.0;
+                }
             }
-            let r = Rect::new(8.0, ny, side_w - 16.0, 29.0);
+            let r = Rect::new(8.0, ny, side_w - 16.0, 28.0);
             let active = state.active_tab == tab;
             let hovered = ctx.is_hovered(r);
             if active {
@@ -387,7 +408,7 @@ pub fn draw_shell(
                 }
             }
             ctx.push_hit(r, UiAction::SelectTab(tab), HitCursor::Hand);
-            ny += 32.0;
+            ny += 30.0;
         }
 
         // 左侧栏底部精简卡片（权限/浅深/浮窗）
