@@ -5,7 +5,7 @@
 //! 1. 自动按磁盘公共路径聚合跨仓项目（如 `D:\cd-work`、`D:\sxt-work\smt-web`）
 //! 2. 单盘符顶层自动解包，避免全部项目套在单个 `D:\` 节点下
 //! 3. 单子目录链自动压缩合并，不制造无意义空层
-//! 4. 单服务且无嵌套子项目的节点直出为服务叶子行，保留相对父目录前缀（如 `ydjg-service / backend`）
+//! 4. 顶层单服务项目保留可折叠项目目录节点；非顶层单服务且无嵌套子项目的节点直出为服务叶子行，保留相对父目录前缀（如 `ydjg-service / backend`）
 //! 5. 多服务项目内仅当某子模块父目录汇聚 >= 2 个服务时才建可折叠子目录，单服务子模块带路径前缀直出
 
 use std::cmp::Ordering;
@@ -256,22 +256,6 @@ fn get_sub_module_parent_segments(item: &ProjectItemVO, root_dir: &str) -> Vec<S
     Vec::new()
 }
 
-fn join_display_prefix(a: &str, b: &str) -> String {
-    let left = a.trim();
-    let right = b.trim();
-    if left.is_empty() {
-        return right.to_owned();
-    }
-    if right.is_empty() {
-        return left.to_owned();
-    }
-    if left.ends_with('\\') || left.ends_with('/') {
-        format!("{left}{right}")
-    } else {
-        format!("{left} / {right}")
-    }
-}
-
 fn compute_leaf_prefix(rel_dir_segs: &[String], service_name: &str) -> String {
     let clean_segs: Vec<&str> = rel_dir_segs
         .iter()
@@ -474,30 +458,14 @@ fn convert_trie_node(
             .map(|ch| convert_trie_node(ch, false, Vec::new()))
             .collect();
 
-        // 单服务且无嵌套子项目：直接提升为服务叶子行
-        if grp.items.len() == 1 && child_sub_projects.is_empty() {
+        // 非顶层单服务且无嵌套子项目：直接提升为服务叶子行（顶层保留可折叠项目目录）
+        if !is_top_level && grp.items.len() == 1 && child_sub_projects.is_empty() {
             let only_item = grp.items.remove(0);
             let sub_parent_segs = get_sub_module_parent_segments(&only_item, &grp.root_dir);
             let mut rel_segs = inherited_display_segs;
             rel_segs.push(node.seg);
 
-            let prefix = if is_top_level {
-                let parent_path = if rel_segs.len() > 1 {
-                    join_path_segments(&rel_segs[..rel_segs.len() - 1])
-                } else {
-                    String::new()
-                };
-                let last_seg = rel_segs.last().map(String::as_str).unwrap_or("");
-                if !sub_parent_segs.is_empty() {
-                    join_display_prefix(&join_path_segments(&rel_segs), &sub_parent_segs.join(" / "))
-                } else if !only_item.name.is_empty()
-                    && last_seg.eq_ignore_ascii_case(&only_item.name)
-                {
-                    parent_path
-                } else {
-                    join_path_segments(&rel_segs)
-                }
-            } else if !sub_parent_segs.is_empty() {
+            let prefix = if !sub_parent_segs.is_empty() {
                 let mut combined = rel_segs;
                 combined.extend(sub_parent_segs);
                 combined.join(" / ")
@@ -508,11 +476,13 @@ fn convert_trie_node(
             return make_service_leaf(only_item, prefix, &grp.root_dir);
         }
 
-        // 多服务项目（或下挂嵌套子项目的项目根）
+        // 多服务项目、顶层项目根或下挂嵌套子项目的项目根
         let internal_children = build_sub_module_children(&grp.root_dir, grp.items);
         let mut all_children = child_sub_projects;
         all_children.extend(internal_children);
-        let display_name = if is_top_level || inherited_display_segs.is_empty() {
+        let display_name = if is_top_level {
+            grp.norm_root.clone()
+        } else if inherited_display_segs.is_empty() {
             node.seg
         } else {
             inherited_display_segs.push(node.seg);

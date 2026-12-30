@@ -643,11 +643,15 @@ fn draw_tree_node(
         ctx.theme.text_3,
     );
 
-    let (glyph, icon_col) = match node.kind {
-        ProjectTreeNodeKind::Workspace => (IconGlyph::Folder, ctx.theme.accent),
-        ProjectTreeNodeKind::Project => (IconGlyph::Repo, ctx.theme.text_2),
-        ProjectTreeNodeKind::Submodule => (IconGlyph::Module, ctx.theme.amber),
-        ProjectTreeNodeKind::Service => (IconGlyph::Repo, ctx.theme.text_3),
+    let (glyph, icon_col) = if depth == 0 {
+        (IconGlyph::Folder, ctx.theme.accent)
+    } else {
+        match node.kind {
+            ProjectTreeNodeKind::Workspace => (IconGlyph::Folder, ctx.theme.accent),
+            ProjectTreeNodeKind::Project => (IconGlyph::Repo, ctx.theme.text_2),
+            ProjectTreeNodeKind::Submodule => (IconGlyph::Module, ctx.theme.amber),
+            ProjectTreeNodeKind::Service => (IconGlyph::Repo, ctx.theme.text_3),
+        }
     };
     let icon_x = chevron_x + 17.0;
     ctx.painter.draw_icon(

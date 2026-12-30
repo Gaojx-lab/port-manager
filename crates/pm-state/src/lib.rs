@@ -2089,4 +2089,84 @@ mod tests {
         st.proj_search = "backend".into();
         assert!(!st.is_tree_node_collapsed(&built.roots[0]));
     }
+
+    #[test]
+    fn top_level_single_service_keeps_project_folder_while_nested_flattens() {
+        let mut st = AppState::from_settings(&UiSettings::default(), 100, true);
+        let mk = |id: &str, name: &str, root: &str, work: &str, sub: &str, lang: &str| {
+            let mut p = ProjectItemVO {
+                id: id.into(),
+                name: name.into(),
+                root_dir: root.into(),
+                work_dir: work.into(),
+                sub_module: sub.into(),
+                language: lang.into(),
+                ..Default::default()
+            };
+            p.runtime.state = "STOPPED".into();
+            p
+        };
+
+        // 场景 1：与多项目工作区并存时，顶层单服务项目 D:\rust-spaces\dydraft 保留可折叠 Project 目录
+        st.projects.items = vec![
+            mk("s1", "a-svc", r"D:\sxt-work\smt", r"D:\sxt-work\smt\a", "a", "Java"),
+            mk("s2", "b-svc", r"D:\sxt-work\smt", r"D:\sxt-work\smt\b", "b", "Java"),
+            mk(
+                "b1",
+                "backend",
+                r"D:\sxt-work\ydjg-service\backend",
+                r"D:\sxt-work\ydjg-service\backend",
+                "",
+                "Python",
+            ),
+            mk(
+                "r1",
+                "dydraft",
+                r"D:\rust-spaces\dydraft",
+                r"D:\rust-spaces\dydraft\crates\dydraft",
+                "crates/dydraft",
+                "Rust",
+            ),
+        ];
+
+        let built = st.project_tree();
+        assert_eq!(built.roots.len(), 2);
+
+        // 顶层单服务 D:\rust-spaces\dydraft 保留为 Project 目录节点，使用完整路径名按自然序排在 D:\sxt-work 前
+        let rust_root = &built.roots[0];
+        assert_eq!(rust_root.kind, ProjectTreeNodeKind::Project);
+        assert_eq!(rust_root.name, r"D:\rust-spaces\dydraft");
+        assert_eq!(rust_root.dir_path, r"D:\rust-spaces\dydraft");
+        assert_eq!(rust_root.root_dir, r"D:\rust-spaces\dydraft");
+        assert_eq!(rust_root.stats.total, 1);
+        assert_eq!(rust_root.stats.stack_tag, "Rust");
+        assert!(built.all_folder_ids.contains(&rust_root.id));
+        assert_eq!(rust_root.children.len(), 1);
+        assert_eq!(rust_root.children[0].kind, ProjectTreeNodeKind::Service);
+        assert_eq!(rust_root.children[0].name, "dydraft");
+        assert_eq!(rust_root.children[0].path_prefix, "crates");
+
+        assert_eq!(built.roots[1].kind, ProjectTreeNodeKind::Workspace);
+        assert_eq!(built.roots[1].name, r"D:\sxt-work");
+        // 非顶层单服务 ydjg-service/backend 仍直出为叶子
+        assert_eq!(built.roots[1].children[1].kind, ProjectTreeNodeKind::Service);
+        assert_eq!(built.roots[1].children[1].path_prefix, "ydjg-service");
+
+        // 场景 2：全列表仅剩单个顶层项目时，仍保留顶层 Project 目录节点并使用完整路径名
+        st.projects.items = vec![mk(
+            "r1",
+            "dydraft",
+            r"D:\rust-spaces\dydraft",
+            r"D:\rust-spaces\dydraft",
+            "",
+            "Rust",
+        )];
+        let single = st.project_tree();
+        assert_eq!(single.roots.len(), 1);
+        assert_eq!(single.roots[0].kind, ProjectTreeNodeKind::Project);
+        assert_eq!(single.roots[0].name, r"D:\rust-spaces\dydraft");
+        assert_eq!(single.roots[0].children.len(), 1);
+        assert_eq!(single.roots[0].children[0].kind, ProjectTreeNodeKind::Service);
+        assert_eq!(single.roots[0].children[0].path_prefix, "");
+    }
 }
